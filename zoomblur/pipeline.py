@@ -57,7 +57,7 @@ _FAILURE_LOG_INTERVAL: float = 2.0
 #: never delivers is unplugged, not blipping.
 _MAX_RECOVERIES: int = 3
 
-_STAGES: tuple[str, ...] = ("capture", "segment", "blur", "send", "total")
+_STAGES: tuple[str, ...] = ("capture", "segment", "track", "blur", "send", "total")
 
 
 class PipelineError(RuntimeError):
@@ -85,6 +85,7 @@ class StageTimings:
 
     capture: float = 0.0
     segment: float = 0.0
+    track: float = 0.0
     blur: float = 0.0
     send: float = 0.0
     total: float = 0.0
@@ -199,7 +200,7 @@ class Stats:
         if not self._samples:
             return "no frames yet"
         parts = [f"{self.fps:5.1f} fps"]
-        for name in ("capture", "segment", "blur", "send"):
+        for name in ("capture", "segment", "track", "blur", "send"):
             parts.append(f"{name[:3]} {self.stage(name)['mean']:4.1f}")
         total = self.stage("total")
         parts.append(f"total {total['mean']:4.1f}ms (p95 {total['p95']:4.1f})")
@@ -236,6 +237,7 @@ class Pipeline:
         source: Any | None = None,
         sink: Any | None = None,
         segmenter: Any | None = None,
+        hand_tracker: Any | None = None,
         on_frame: Callable[[np.ndarray, StageTimings], Any] | None = None,
         debug_overlay: bool = False,
     ) -> None:
@@ -246,12 +248,14 @@ class Pipeline:
         self._source = source
         self._sink = sink
         self._segmenter = segmenter
+        self._hand_tracker = hand_tracker
         # Injected collaborators belong to the caller; we only close our own —
         # plus any injected source/sink that arrived closed and that start()
         # therefore had to open (see _release).
         self._owns_source = source is None
         self._owns_sink = sink is None
         self._owns_segmenter = segmenter is None
+        self._owns_hand_tracker = hand_tracker is None
         self._opened_source = False
         self._opened_sink = False
 
@@ -259,6 +263,14 @@ class Pipeline:
         # Segmenters swapped out mid-run; closed on the loop thread, never on
         # the thread that called update_settings.  See _drain_retired().
         self._retired: list[Any] = []
+        #: Fingertips from the most recent tracked frame.  Read by the preview;
+        #: an immutable tuple replaced by a single assignment, so a reader always
+        #: sees one complete frame's worth of points.
+        self._fingertips: tuple[Any, ...] = ()
+        #: Throttle for tracker-failure logging.  Deliberately separate from
+        #: _last_failure_log: tracker faults must not touch the frame-failure
+        #: counter (see _track_quietly).
+        self._last_track_log = 0.0
         #: The collaborators the caller injected, restored by _release() so a
         #: retry after a failure reuses them instead of silently constructing
         #: real hardware.
@@ -331,6 +343,20 @@ class Pipeline:
         """The segmenter, once :meth:`start` has resolved it."""
         return self._segmenter
 
+    @property
+    def hand_tracker(self) -> Any | None:
+        """The hand tracker, once :meth:`start` has resolved it (or ``None``)."""
+        return self._hand_tracker
+
+    @property
+    def fingertips(self) -> tuple[Any, ...]:
+        """Fingertips from the most recent tracked frame; ``()`` when idle.
+
+        Safe to read from any thread: the value is an immutable tuple swapped in
+        by a single assignment.
+        """
+        return self._fingertips
+
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
         """Build and open every missing collaborator.  Idempotent."""
@@ -344,6 +370,7 @@ class Pipeline:
         try:
             self._ensure_post_processor(settings)
             self._ensure_segmenter(settings)
+            self._ensure_hand_tracker(settings)
             self._ensure_source(settings)
             self._ensure_sink(settings)
         except BaseException as exc:
@@ -439,6 +466,18 @@ class Pipeline:
         )
         if rebuild and self._owns_segmenter:
             self._rebuild_segmenter(new)
+
+        # max_hands and hand_confidence are baked into the tracker at
+        # construction time, so honouring them means rebuilding it.  Turning
+        # tracking on for the first time builds one lazily here rather than at
+        # start(), so a session that never enables it never pays for the model.
+        retrack = (
+            old.max_hands != new.max_hands
+            or old.hand_confidence != new.hand_confidence
+            or (new.hand_tracking and not old.hand_tracking)
+        )
+        if retrack and self._owns_hand_tracker and self._started:
+            self._rebuild_hand_tracker(new)
 
         return new
 
@@ -592,6 +631,7 @@ class Pipeline:
             settings = self._settings
             post = self._post
             segmenter = self._segmenter
+            tracker = self._hand_tracker
         source = self._source
         sink = self._sink
         if source is None or sink is None:  # pragma: no cover - start() guarantees these
@@ -610,6 +650,14 @@ class Pipeline:
             height, width = frame.shape[:2]
             mask = post.process(raw, (width, height)) if post is not None else raw
             t_segment = time.perf_counter()
+
+        # Tracking reads the sharp captured frame and never writes to it, which
+        # is what keeps the outgoing feed clean by construction.  It is
+        # independent of blur_enabled: you can track with the blur off.
+        t_track = t_segment
+        if settings.hand_tracking and tracker is not None:
+            self._fingertips = self._track_quietly(tracker, frame)
+            t_track = time.perf_counter()
 
         if mask is not None:
             output = self._effects().process_frame(
@@ -640,7 +688,8 @@ class Pipeline:
         timings = StageTimings(
             capture=(t_capture - t_start) * 1000.0,
             segment=(t_segment - t_capture) * 1000.0,
-            blur=(t_blur - t_segment) * 1000.0,
+            track=(t_track - t_segment) * 1000.0,
+            blur=(t_blur - t_track) * 1000.0,
             send=(t_send - t_blur) * 1000.0,
             total=(t_send - t_start) * 1000.0,
         )
@@ -680,7 +729,7 @@ class Pipeline:
         with self._lock:
             retired, self._retired = self._retired, []
         for obj in retired:
-            self._close_quietly(obj, "segmenter")
+            self._close_quietly(obj, "retired collaborator")
 
     def _invoke_callback(self, frame: np.ndarray, timings: StageTimings) -> Any:
         """Run ``on_frame``; a raised exception must never kill the loop."""
@@ -691,6 +740,26 @@ class Pipeline:
         except Exception:  # noqa: BLE001 - a UI bug should not stop the camera
             logger.exception("on_frame callback raised; continuing")
             return None
+
+    def _track_quietly(self, tracker: Any, frame: np.ndarray) -> tuple[Any, ...]:
+        """Run the tracker; a failure degrades to 'no new points', never a stop.
+
+        This deliberately does **not** go through :meth:`_log_frame_failure`.
+        That path drives the ``_MAX_CONSECUTIVE_FAILURES`` counter, so a tracker
+        that failed on every frame would abort the pipeline after 60 frames —
+        the exact opposite of the rule that a hand-tracking fault must never
+        stop the camera.  Losing the dots is acceptable; dropping the meeting is
+        not.
+        """
+        try:
+            result = tracker.track(frame)
+        except Exception:  # noqa: BLE001 - a tracker bug must not stop the camera
+            now = time.monotonic()
+            if now - self._last_track_log >= _FAILURE_LOG_INTERVAL:
+                self._last_track_log = now
+                logger.exception("Hand tracking failed; keeping the previous fingertips")
+            return self._fingertips
+        return tuple(result) if result else ()
 
     def _sleep_until_next_frame(self) -> None:
         """Let the sink pace us; a sink without pacing simply does nothing."""
@@ -795,6 +864,37 @@ class Pipeline:
             if self._post is not None:
                 self._rebuild_post_processor(settings)
         logger.info("Segmenter: %s", getattr(new, "name", type(new).__name__))
+
+    def _ensure_hand_tracker(self, settings: Settings) -> None:
+        """Build a tracker only when tracking is actually on.
+
+        Loading the landmarker costs real time and memory, so a session that
+        never enables tracking never pays for it.
+        """
+        if self._hand_tracker is not None or not settings.hand_tracking:
+            return
+        self._rebuild_hand_tracker(settings)
+
+    def _rebuild_hand_tracker(self, settings: Settings) -> None:
+        """Build a hand tracker for the current settings; never raises."""
+        from zoomblur.hands import create_hand_tracker  # noqa: PLC0415
+
+        new = create_hand_tracker(
+            "auto",
+            max_hands=settings.max_hands,
+            confidence=settings.hand_confidence,
+        )
+        with self._lock:
+            old = self._hand_tracker if self._owns_hand_tracker else None
+            self._hand_tracker = new
+            self._owns_hand_tracker = True
+            if old is not None:
+                self._retired.append(old)
+        logger.debug(
+            "Hand tracker rebuilt (max_hands=%d, confidence=%.2f)",
+            settings.max_hands,
+            settings.hand_confidence,
+        )
 
     def _ensure_source(self, settings: Settings) -> None:
         if self._source is not None:
@@ -918,6 +1018,12 @@ class Pipeline:
         if self._segmenter is not None and self._owns_segmenter:
             self._close_quietly(self._segmenter, "segmenter")
             self._segmenter = None
+        if self._hand_tracker is not None and self._owns_hand_tracker:
+            self._close_quietly(self._hand_tracker, "hand tracker")
+            self._hand_tracker = None
+        # Deliberately not reset: fingertips are a "last known" reading, like
+        # frames_processed, that a UI may still want after the camera stops -
+        # see test_fingertips_are_published_on_the_pipeline.
         post = self._post
         if post is not None:
             reset = getattr(post, "reset", None)

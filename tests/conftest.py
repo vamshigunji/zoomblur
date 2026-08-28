@@ -151,6 +151,38 @@ class CountingSegmenter:
         self.closes += 1
 
 
+class FakeHandTracker:
+    """A :class:`zoomblur.hands.HandTracker` stand-in.
+
+    ``raises`` makes every :meth:`track` call fail, which is how the suite
+    proves a broken tracker cannot stop the camera.
+    """
+
+    name = "fake"
+
+    def __init__(
+        self,
+        hands: tuple = (),
+        *,
+        raises: BaseException | None = None,
+    ) -> None:
+        self.hands = hands
+        self.raises = raises
+        self.calls = 0
+        self.closes = 0
+        self.frames: list[Any] = []
+
+    def track(self, frame_bgr: np.ndarray) -> tuple:
+        self.calls += 1
+        self.frames.append(frame_bgr)
+        if self.raises is not None:
+            raise self.raises
+        return self.hands
+
+    def close(self) -> None:
+        self.closes += 1
+
+
 # --------------------------------------------------------------------------- #
 # fixtures
 # --------------------------------------------------------------------------- #

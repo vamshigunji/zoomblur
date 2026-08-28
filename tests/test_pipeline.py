@@ -9,12 +9,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from conftest import CountingSegmenter, FakeSink, FakeSource, StrictSink
+from conftest import CountingSegmenter, FakeHandTracker, FakeSink, FakeSource, StrictSink
 from zoomblur.capture import CameraError
 from zoomblur.config import Settings
 from zoomblur.pipeline import Pipeline, PipelineError, StageTimings, Stats
 
-_STAGES = ("capture", "segment", "blur", "send", "total")
+_STAGES = ("capture", "segment", "track", "blur", "send", "total")
 
 
 def _settings(**kwargs: object) -> Settings:
@@ -925,6 +925,222 @@ def test_a_flapping_camera_warns_on_every_size_change(caplog) -> None:
 
     warnings = [r for r in caplog.records if "rescaling" in r.getMessage()]
     assert len(warnings) == 2, f"expected a warning per change, got {len(warnings)}"
+
+
+# --------------------------------------------------------------------------- #
+# fingertip tracking
+# --------------------------------------------------------------------------- #
+def _tracking_settings(**kwargs):
+    """Base settings with tracking on and a tiny frame, for the tests below."""
+    return Settings(
+        width=96, height=64, fps=30, hand_tracking=True, **kwargs
+    ).clamped()
+
+
+def test_track_is_a_timed_stage() -> None:
+    from zoomblur.pipeline import _STAGES
+
+    assert "track" in _STAGES
+    assert _STAGES.index("track") == _STAGES.index("segment") + 1
+    assert _STAGES.index("track") < _STAGES.index("blur")
+
+
+def test_the_tracker_is_called_once_per_frame() -> None:
+    from zoomblur.hands import Fingertips
+
+    tracker = FakeHandTracker((Fingertips(tips=((0.5, 0.5),) * 5),))
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=3)
+    assert tracker.calls == 3
+
+
+def test_fingertips_are_published_on_the_pipeline() -> None:
+    from zoomblur.hands import Fingertips
+
+    hand = Fingertips(tips=((0.25, 0.75),) * 5, handedness="Left", score=0.9)
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=FakeHandTracker((hand,)),
+    )
+    assert pipeline.fingertips == ()  # valid before the first frame
+    with pipeline:
+        pipeline.run(max_frames=1)
+    assert pipeline.fingertips == (hand,)
+
+
+def test_the_tracker_sees_the_sharp_frame_not_the_blurred_one() -> None:
+    """Tracking a blurred image would be slower to converge and simply wrong."""
+    tracker = FakeHandTracker()
+    sink = FakeSink()
+    pipeline = Pipeline(
+        _tracking_settings(blur_strength=100),
+        source=FakeSource(96, 64),
+        sink=sink,
+        segmenter=CountingSegmenter(value=0.0),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+    # The frame handed to the tracker is not the one that reached the sink.
+    assert not np.array_equal(tracker.frames[0], sink.frames[0])
+
+
+def test_tracking_disabled_never_calls_the_tracker_and_costs_nothing() -> None:
+    tracker = FakeHandTracker()
+    pipeline = Pipeline(
+        Settings(width=96, height=64, hand_tracking=False).clamped(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        stats = pipeline.run(max_frames=3)
+    assert tracker.calls == 0
+    assert stats.stage("track")["mean"] == 0.0
+
+
+def test_tracking_runs_even_with_the_blur_off() -> None:
+    tracker = FakeHandTracker()
+    pipeline = Pipeline(
+        _tracking_settings(blur_enabled=False),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=2)
+    assert tracker.calls == 2
+
+
+def test_a_permanently_broken_tracker_does_not_stop_the_camera() -> None:
+    """The regression test for the failure-counter hazard: routing tracker
+    errors through _log_frame_failure would trip _MAX_CONSECUTIVE_FAILURES and
+    abort the pipeline, which is the exact opposite of the rule."""
+    from zoomblur.pipeline import _MAX_CONSECUTIVE_FAILURES
+
+    frames = _MAX_CONSECUTIVE_FAILURES + 10
+    sink = FakeSink()
+    tracker = FakeHandTracker(raises=RuntimeError("landmarker exploded"))
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=sink,
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        stats = pipeline.run(max_frames=frames)
+
+    assert stats.total_frames == frames
+    assert len(sink.frames) == frames
+    assert pipeline.last_error is None
+
+
+def test_a_failing_tracker_leaves_the_previous_fingertips_in_place() -> None:
+    from zoomblur.hands import Fingertips
+
+    hand = Fingertips(tips=((0.5, 0.5),) * 5)
+    tracker = FakeHandTracker((hand,))
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+        assert pipeline.fingertips == (hand,)
+        tracker.raises = RuntimeError("gone")
+        pipeline.run(max_frames=1)
+        assert pipeline.fingertips == (hand,)
+
+
+def test_close_closes_an_owned_tracker_but_not_an_injected_one() -> None:
+    tracker = FakeHandTracker()
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        hand_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+    pipeline.close()
+    assert tracker.closes == 0  # injected: the caller owns it
+
+
+def test_turning_tracking_on_mid_run_builds_a_tracker() -> None:
+    pipeline = Pipeline(
+        Settings(width=96, height=64, hand_tracking=False).clamped(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+        assert pipeline.hand_tracker is None
+        pipeline.update_settings(hand_tracking=True)
+        assert pipeline.hand_tracker is not None
+        pipeline.run(max_frames=1)
+
+
+def test_changing_max_hands_retires_the_old_tracker() -> None:
+    pipeline = Pipeline(
+        _tracking_settings(max_hands=2),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+        first = pipeline.hand_tracker
+        pipeline.update_settings(max_hands=4)
+        pipeline.run(max_frames=1)
+        assert pipeline.hand_tracker is not first
+
+
+def test_tracking_does_not_change_the_outgoing_frame() -> None:
+    """The spec's load-bearing promise: the tracker reads, never writes.
+
+    Nobody in the meeting may see anything. Run the same seeded source twice —
+    tracking off, then on with a tracker returning real fingertips — and require
+    the frames that reached the sink to be byte-identical.
+    """
+    from zoomblur.hands import Fingertips
+
+    hand = (Fingertips(tips=((0.5, 0.5),) * 5),)
+    frames: dict[bool, list[np.ndarray]] = {}
+    for tracking in (False, True):
+        sink = FakeSink()
+        pipeline = Pipeline(
+            Settings(width=96, height=64, hand_tracking=tracking).clamped(),
+            source=FakeSource(96, 64),
+            sink=sink,
+            segmenter=CountingSegmenter(),
+            hand_tracker=FakeHandTracker(hand),
+        )
+        with pipeline:
+            pipeline.run(max_frames=2)
+        frames[tracking] = sink.frames
+
+    assert len(frames[False]) == len(frames[True]) == 2
+    for off_frame, on_frame in zip(frames[False], frames[True]):
+        assert np.array_equal(off_frame, on_frame)
+
 
 def test_a_camera_that_comes_back_keeps_the_stream_alive() -> None:
     """A blip must not end the run, and must not drop the virtual camera.
