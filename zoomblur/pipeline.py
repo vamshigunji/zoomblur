@@ -1,11 +1,15 @@
-"""Frame pipeline: capture -> segment -> blur/composite -> virtual camera.
+"""Frame pipeline: capture -> segment -> track -> blur/composite -> virtual camera.
 
 This module owns the hot loop and nothing else.  Every collaborator (camera
-source, virtual-camera sink, segmenter) is injectable through
+source, virtual-camera sink, segmenter, hand tracker) is injectable through
 :class:`Pipeline`'s constructor; when a collaborator is *not* injected it is
 built lazily from :class:`zoomblur.config.Settings` the first time the
 pipeline starts.  That is what makes the loop testable without hardware:
 tests pass fakes, production passes nothing.
+
+The track stage is a side branch, not a link in the chain: its output goes
+only to the preview window, never into the frame the virtual camera sends
+on - see :mod:`zoomblur.hands` for why.
 
 Design contract
 ---------------
@@ -208,21 +212,22 @@ class Stats:
 
 
 class Pipeline:
-    """Owns the capture -> segment -> blur -> send loop.
+    """Owns the capture -> segment -> track -> blur -> send loop.
 
     Parameters
     ----------
     settings:
         Effective settings; a clamped copy is stored, the caller's object is
         never mutated.
-    source, sink, segmenter:
+    source, sink, segmenter, hand_tracker:
         Optional collaborators.  The rule is "we close what we opened":
         anything the pipeline builds itself is closed by :meth:`close`; an
-        injected ``segmenter`` is never opened and never closed; an injected
-        ``source``/``sink`` is opened by :meth:`start` only if it does not
-        already report ``is_open``, and is closed again only in that case.
-        Hand in an already-open collaborator (or one without ``open()``) and
-        its lifetime stays entirely yours, so tests can reuse their fakes.
+        injected ``segmenter``/``hand_tracker`` is never opened and never
+        closed; an injected ``source``/``sink`` is opened by :meth:`start`
+        only if it does not already report ``is_open``, and is closed again
+        only in that case.  Hand in an already-open collaborator (or one
+        without ``open()``) and its lifetime stays entirely yours, so tests
+        can reuse their fakes.
     on_frame:
         Called with ``(output_frame_bgr, timings)`` after every successfully
         processed frame.  Returning ``False`` asks the loop to stop (that is

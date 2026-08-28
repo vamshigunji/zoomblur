@@ -526,16 +526,35 @@ def test_factory_falls_back_to_auto_on_an_unknown_backend_name(tmp_path, monkeyp
     tracker.close()
 
 
-def test_factory_clamps_max_hands() -> None:
+def test_factory_clamps_max_hands(monkeypatch) -> None:
+    """Deviation from the brief: NullHandTracker dropped its inert max_hands
+    kwarg (track() never read it - see the refactor commit), so this now
+    clamps against the mediapipe backend, the only one that actually uses the
+    value, with mediapipe stubbed out so it never touches disk or the real
+    out-of-process probe.
+    """
+    import zoomblur.hands as hands_module
     from zoomblur.hands import create_hand_tracker
 
-    tracker = create_hand_tracker("none", max_hands=99)
-    assert tracker.max_hands == 4
-    tracker.close()
+    seen = []
 
-    tracker = create_hand_tracker("none", max_hands=0)
-    assert tracker.max_hands == 1
-    tracker.close()
+    class _FakeTracker:
+        name = "mediapipe"
+
+        def __init__(self, **kwargs):
+            seen.append(kwargs["max_hands"])
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
+    monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", lambda *_a, **_k: True)
+    monkeypatch.setattr(hands_module, "MediaPipeHandTracker", _FakeTracker)
+
+    create_hand_tracker("mediapipe", max_hands=99).close()
+    create_hand_tracker("mediapipe", max_hands=0).close()
+
+    assert seen == [4, 1]
 
 
 def test_the_null_fallback_is_not_the_fake_one() -> None:

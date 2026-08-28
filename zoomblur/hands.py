@@ -54,6 +54,8 @@ from typing import Any, Final, Protocol
 import cv2
 import numpy as np
 
+from zoomblur.segmentation import _validate_bgr
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -122,18 +124,6 @@ landmarker = vision.HandLandmarker.create_from_options(
 )
 landmarker.close()
 """
-
-
-def _validate_bgr(frame_bgr: np.ndarray) -> tuple[int, int]:
-    """Check a BGR frame and return its ``(width, height)``."""
-    if not isinstance(frame_bgr, np.ndarray):
-        raise ValueError(f"frame_bgr must be a numpy array; got {type(frame_bgr).__name__}")
-    if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
-        raise ValueError(f"frame_bgr must be HxWx3 BGR; got shape {frame_bgr.shape}")
-    width, height = int(frame_bgr.shape[1]), int(frame_bgr.shape[0])
-    if width <= 0 or height <= 0:
-        raise ValueError(f"frame_bgr must be non-empty; got shape {frame_bgr.shape}")
-    return width, height
 
 
 def _clamp01(value: float) -> float:
@@ -320,9 +310,8 @@ class NullHandTracker:
 
     name: str = "none"
 
-    def __init__(self, *, fake: bool = False, max_hands: int = 2) -> None:
+    def __init__(self, *, fake: bool = False) -> None:
         self.fake = bool(fake)
-        self.max_hands = _clamp_hands(max_hands)
         self._frame = 0
         self._closed = False
 
@@ -556,7 +545,7 @@ def create_hand_tracker(
 
     builders = {
         "mediapipe": _build_mediapipe,
-        "none": lambda: NullHandTracker(max_hands=hands),
+        "none": lambda: NullHandTracker(),
     }
 
     for backend in chain:
@@ -575,4 +564,4 @@ def create_hand_tracker(
     # Unreachable in practice: NullHandTracker's constructor cannot fail.  Kept
     # so the function honours its "never raises" contract even if that changes.
     logger.error("All hand backends failed; reporting no hands")
-    return NullHandTracker(max_hands=hands)
+    return NullHandTracker()

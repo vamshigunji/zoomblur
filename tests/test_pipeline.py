@@ -1068,7 +1068,7 @@ def test_a_failing_tracker_leaves_the_previous_fingertips_in_place() -> None:
         assert pipeline.fingertips == (hand,)
 
 
-def test_close_closes_an_owned_tracker_but_not_an_injected_one() -> None:
+def test_close_closes_an_owned_tracker_but_not_an_injected_one(monkeypatch) -> None:
     tracker = FakeHandTracker()
     pipeline = Pipeline(
         _tracking_settings(),
@@ -1081,6 +1081,23 @@ def test_close_closes_an_owned_tracker_but_not_an_injected_one() -> None:
         pipeline.run(max_frames=1)
     pipeline.close()
     assert tracker.closes == 0  # injected: the caller owns it
+
+    # The other half: a tracker the pipeline built itself (nothing passed as
+    # hand_tracker=) must actually be released by close().
+    import zoomblur.hands as hands_module
+
+    owned = FakeHandTracker()
+    monkeypatch.setattr(hands_module, "create_hand_tracker", lambda *args, **kwargs: owned)
+    owned_pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+    )
+    with owned_pipeline:
+        owned_pipeline.run(max_frames=1)
+    owned_pipeline.close()
+    assert owned.closes == 1  # owned: the pipeline built it, so close() must release it
 
 
 def test_turning_tracking_on_mid_run_builds_a_tracker() -> None:
@@ -1109,6 +1126,7 @@ def test_changing_max_hands_retires_the_old_tracker() -> None:
         pipeline.run(max_frames=1)
         first = pipeline.hand_tracker
         pipeline.update_settings(max_hands=4)
+        assert first in pipeline._retired  # retired, not closed inline on this thread
         pipeline.run(max_frames=1)
         assert pipeline.hand_tracker is not first
 
