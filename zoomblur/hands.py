@@ -49,7 +49,7 @@ import math
 import os
 import pathlib
 from dataclasses import dataclass
-from typing import Any, Final, Protocol, Sequence
+from typing import Any, Final, Protocol
 
 import cv2
 import numpy as np
@@ -106,11 +106,16 @@ def _validate_bgr(frame_bgr: np.ndarray) -> tuple[int, int]:
         raise ValueError(f"frame_bgr must be a numpy array; got {type(frame_bgr).__name__}")
     if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
         raise ValueError(f"frame_bgr must be HxWx3 BGR; got shape {frame_bgr.shape}")
-    return int(frame_bgr.shape[1]), int(frame_bgr.shape[0])
+    width, height = int(frame_bgr.shape[1]), int(frame_bgr.shape[0])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"frame_bgr must be non-empty; got shape {frame_bgr.shape}")
+    return width, height
 
 
 def _clamp01(value: float) -> float:
     """Clamp a coordinate into ``[0, 1]``."""
+    if value != value:  # NaN
+        return 0.0
     return 0.0 if value < 0.0 else 1.0 if value > 1.0 else float(value)
 
 
@@ -132,6 +137,40 @@ def _clamp_confidence(value: Any) -> float:
     if number != number:  # NaN
         return 0.5
     return 0.0 if number < 0.0 else 1.0 if number > 1.0 else number
+
+
+def find_hand_model() -> pathlib.Path | None:
+    """Return a cached MediaPipe ``hand_landmarker.task``, if one exists.
+
+    Reuses :mod:`zoomblur.segmentation`'s finder rather than duplicating its
+    env-override, unreadable-directory and sort-order handling.  Never
+    downloads: a model is used only if it is already on disk.
+    """
+    from zoomblur.segmentation import _find_model  # noqa: PLC0415 - sibling helper, deliberate
+
+    return _find_model(ENV_HAND_MODEL, ".task", ("hand",))
+
+
+def available_hand_backends() -> list[str]:
+    """Return the hand backends that look usable *right now*, in ``auto`` order.
+
+    A cheap probe for ``--check``: asks :mod:`importlib` whether ``mediapipe``
+    exists and looks on disk for a model, without importing mediapipe (which
+    costs hundreds of milliseconds loading native libraries).  ``mediapipe`` is
+    listed only when both halves are present, because advertising a backend that
+    then fails to build is worse than not advertising it at all.
+    """
+    import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+    found: list[str] = []
+    try:
+        installed = importlib.util.find_spec("mediapipe") is not None
+    except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+        installed = False
+    if installed and find_hand_model() is not None:
+        found.append("mediapipe")
+    found.append("none")
+    return found
 
 
 @dataclass(frozen=True)
