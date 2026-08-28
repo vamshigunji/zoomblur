@@ -590,6 +590,23 @@ def test_probe_returns_false_on_sigabrt(monkeypatch, _reset_probe_cache) -> None
     assert mediapipe_hands_is_safe("hand_landmarker.task") is False
 
 
+def test_probe_logs_a_warning_when_it_reports_unsafe(monkeypatch, _reset_probe_cache, caplog) -> None:
+    """This WARNING is the only signal a user gets explaining why they see no
+    dots; nothing else catches it if it is ever silenced, so assert it exists
+    (not its exact wording, which should stay free to change)."""
+    import logging
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], returncode=-6)
+    )
+    with caplog.at_level(logging.WARNING, logger="zoomblur.hands"):
+        assert mediapipe_hands_is_safe("hand_landmarker.task") is False
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
 def test_probe_returns_false_on_timeout(monkeypatch, _reset_probe_cache) -> None:
     import subprocess
 
@@ -654,19 +671,32 @@ def test_probe_result_is_cached(monkeypatch, _reset_probe_cache) -> None:
 def test_factory_falls_back_to_null_when_the_probe_says_unsafe(monkeypatch, _reset_probe_cache) -> None:
     """The regression test for the whole crash class: if the probe finds the
     hand graph unsafe, the factory must step down to NullHandTracker rather
-    than ever constructing a HandLandmarker in this process."""
+    than ever constructing a HandLandmarker in this process.
+
+    A raising mock is not enough here: create_hand_tracker's chain loop wraps
+    every builder in a broad ``except Exception: ... continue``, so if the
+    probe gate in ``_build_mediapipe`` were ever deleted, the mock would still
+    get constructed, still raise, and that exception would just be absorbed
+    and logged like any other backend failure -- the test would keep passing
+    for the wrong reason. A call counter makes "never called" distinguishable
+    from "called and its exception was swallowed".
+    """
     import zoomblur.hands as hands_module
     from zoomblur.hands import NullHandTracker, create_hand_tracker
 
     monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
     monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", lambda *_a, **_k: False)
 
-    def _explode(**_kwargs):
+    calls = {"n": 0}
+
+    def _record(**_kwargs):
+        calls["n"] += 1
         raise AssertionError("MediaPipeHandTracker must not be constructed when the probe says unsafe")
 
-    monkeypatch.setattr(hands_module, "MediaPipeHandTracker", _explode)
+    monkeypatch.setattr(hands_module, "MediaPipeHandTracker", _record)
 
     tracker = create_hand_tracker("mediapipe")
+    assert calls["n"] == 0, "the probe gate was bypassed: MediaPipeHandTracker was constructed"
     assert isinstance(tracker, NullHandTracker)
     tracker.close()
 

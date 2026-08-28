@@ -186,7 +186,10 @@ def mediapipe_hands_is_safe(model: "os.PathLike[str] | str", *, force: bool = Fa
     mid-call.  So we find out in a subprocess we can afford to lose.
 
     The result is cached, because the probe costs a Python interpreter start
-    plus a model load and the answer cannot change while we run.
+    plus a model load and the answer cannot change while we run.  Pass
+    ``force=True`` to re-run it anyway — the only way to re-probe within a
+    live process, e.g. after a transient failure (see below) that a retry
+    might resolve.
     """
     global _probe_result
     if _probe_result is not None and not force:
@@ -210,23 +213,34 @@ def mediapipe_hands_is_safe(model: "os.PathLike[str] | str", *, force: bool = Fa
             timeout=_PROBE_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
+        # Transient, not definitive: this says nothing about whether mediapipe
+        # itself is broken, only that the probe did not finish in time (e.g. a
+        # loaded machine).  Distinct wording from the crash case below so a
+        # user can tell "try again" from "this build is broken".
         logger.warning(
-            "mediapipe's hand tracker probe did not finish within %.0fs; "
-            "fingertip tracking will report no hands",
+            "The mediapipe hand tracker probe could not complete within %.0fs "
+            "(machine may be under load); assuming unsafe for now — fingertip "
+            "tracking will report no hands.  Call mediapipe_hands_is_safe(..., "
+            "force=True) to re-probe",
             _PROBE_TIMEOUT_S,
         )
         _probe_result = False
         return _probe_result
     except OSError as exc:
+        # Also transient/environmental (e.g. a temporarily unspawnable
+        # interpreter), not evidence that mediapipe itself crashes.
         logger.warning(
-            "Could not run the mediapipe hand tracker probe (%s); "
-            "fingertip tracking will report no hands",
+            "The mediapipe hand tracker probe could not run (%s); assuming "
+            "unsafe for now — fingertip tracking will report no hands.  Call "
+            "mediapipe_hands_is_safe(..., force=True) to re-probe",
             exc,
         )
         _probe_result = False
         return _probe_result
 
     if completed.returncode != 0:
+        # Definitive: the child actually ran and did not exit cleanly — this
+        # is the real crash signal, not a "try again" situation.
         logger.warning(
             "mediapipe's hand tracker crashes this Python build (exit %s); "
             "fingertip tracking will report no hands",
