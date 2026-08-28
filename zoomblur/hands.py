@@ -28,9 +28,10 @@ Design contract
   reduction happens at this boundary so nothing downstream can start depending
   on knuckles.
 * :func:`create_hand_tracker` never raises; it logs and steps down the chain.
-* Only ``numpy`` and ``cv2`` are imported at module scope.  ``mediapipe`` is
-  imported inside the constructor that needs it, so this module imports cleanly
-  on a machine without it.
+* Only ``numpy``, ``cv2`` and :mod:`zoomblur.segmentation` (itself stdlib +
+  ``cv2`` + ``numpy`` at module scope) are imported at module scope.
+  ``mediapipe`` is imported inside the constructor that needs it, so this
+  module imports cleanly on a machine without it.
 * Nothing here ever touches the network.  A model file is used only if it is
   already on disk.
 
@@ -103,7 +104,12 @@ _INFERENCE_WIDTH: Final[int] = 256
 _TIMESTAMP_STEP_MS: Final[int] = 33
 
 #: Seconds to wait for the out-of-process safety probe before giving up.
-_PROBE_TIMEOUT_S: Final[float] = 30.0
+#: This can run inline on the frame-loop thread (a preview keypress ->
+#: update_settings() -> _rebuild_hand_tracker() chain), so the ceiling is
+#: sized for "how long can a live meeting's video freeze", not for
+#: generosity toward a loaded machine.  The observed probe takes ~0.5s;
+#: 5s is a 10x margin over that, not a guess at the slowest plausible one.
+_PROBE_TIMEOUT_S: Final[float] = 5.0
 
 #: Cached probe result; ``None`` means "not yet probed".
 _probe_result: bool | None = None
@@ -180,6 +186,11 @@ def mediapipe_hands_is_safe(model: "os.PathLike[str] | str", *, force: bool = Fa
     ``force=True`` to re-run it anyway — the only way to re-probe within a
     live process, e.g. after a transient failure (see below) that a retry
     might resolve.
+
+    ``True`` means only that *construction* is safe: the child builds a
+    landmarker and closes it without ever calling ``detect_for_video``.  A
+    build whose graph aborts during inference rather than construction would
+    still pass this probe.
     """
     global _probe_result
     if _probe_result is not None and not force:
@@ -354,9 +365,13 @@ class MediaPipeHandTracker:
     Raises
     ------
     ImportError
-        If ``mediapipe`` is not installed, no model file is found, or the
-        landmarker cannot be constructed. :func:`create_hand_tracker` treats
-        this as "step down the chain".
+        If ``mediapipe`` is not installed or no model file is found.
+        :func:`create_hand_tracker` treats this as "step down the chain".
+
+    On some builds, constructing the landmarker itself does not raise at
+    all: it aborts the process with a native ``LOG(FATAL)``.  Check
+    :func:`mediapipe_hands_is_safe` before constructing this class directly;
+    :func:`create_hand_tracker` already does.
     """
 
     name: str = "mediapipe"

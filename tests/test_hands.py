@@ -721,9 +721,14 @@ def test_factory_falls_back_to_null_when_the_probe_says_unsafe(monkeypatch, _res
 
 
 def test_available_hand_backends_default_does_not_call_the_probe(monkeypatch) -> None:
+    import importlib.util
+
     import zoomblur.hands as hands_module
     from zoomblur.hands import available_hand_backends
 
+    # mediapipe is an optional extra; fake it "installed" so this test's
+    # outcome doesn't depend on whether it's actually present on this machine.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "mediapipe" else None)
     monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
 
     def _explode(*_a, **_k):
@@ -734,9 +739,14 @@ def test_available_hand_backends_default_does_not_call_the_probe(monkeypatch) ->
 
 
 def test_available_hand_backends_deep_calls_the_probe(monkeypatch) -> None:
+    import importlib.util
+
     import zoomblur.hands as hands_module
     from zoomblur.hands import available_hand_backends
 
+    # mediapipe is an optional extra; fake it "installed" so this test's
+    # outcome doesn't depend on whether it's actually present on this machine.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "mediapipe" else None)
     monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
 
     calls = {"n": 0}

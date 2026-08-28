@@ -188,7 +188,7 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | **"Blur" trackbar** | Drag to set strength 0–100 live. |
 | Window close button | Quit. |
 
-The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `blur` / `send`), the blur state and strength, and the active segmentation backend. The preview is mirrored by default (it is a mirror, not the outgoing feed — what Zoom sees is un-mirrored); set `mirror_preview` to `false` in the config to turn that off.
+The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `trk` / `blur` / `send`), the blur state and strength, and the active segmentation backend. The preview is mirrored by default (it is a mirror, not the outgoing feed — what Zoom sees is un-mirrored); set `mirror_preview` to `false` in the config to turn that off.
 
 ### Fingertip tracking
 
