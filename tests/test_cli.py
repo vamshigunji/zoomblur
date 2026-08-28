@@ -245,6 +245,42 @@ def test_benchmark_honours_the_no_blur_flag(fake_camera: list[Any], tmp_path: pa
     assert fake_camera[0].reads == 2
 
 
+def test_benchmark_profile_includes_the_track_stage(
+    capsys: pytest.CaptureFixture[str],
+    fake_camera: list[Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression guard for cli.py's own copy of ``_STAGES``.
+
+    cli.py keeps a private copy of pipeline.py's ``_STAGES`` tuple (it drives
+    both the printed --benchmark profile table and the per-sample dict), so
+    it can silently drift out of sync with the pipeline's - which is exactly
+    what happened when the track stage was added everywhere except here.
+    Checking the tuples match catches any future 3-way divergence directly;
+    checking the printed output catches a bug in how cli.py *uses* the tuple.
+    """
+    from zoomblur.pipeline import _STAGES as pipeline_stages
+
+    assert cli._STAGES == pipeline_stages
+
+    cfg = tmp_path / "config.json"
+    code = main(
+        [
+            "--benchmark",
+            "3",
+            "--dry-run",
+            "--backend",
+            "none",
+            "--no-preview",
+            "--config",
+            str(cfg),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "track" in out.lower()
+
+
 # --------------------------------------------------------------------------- #
 # default run
 # --------------------------------------------------------------------------- #
