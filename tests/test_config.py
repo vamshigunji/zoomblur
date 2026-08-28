@@ -87,6 +87,12 @@ def test_convenience_properties() -> None:
         ("segmentation_backend", "bogus", "auto"),
         ("segmentation_backend", "  MediaPipe ", "mediapipe"),
         ("segmentation_backend", 17, "auto"),
+        # max_hands: 1..4
+        ("max_hands", 0, 1),
+        ("max_hands", 99, 4),
+        # hand_confidence: 0.0..1.0
+        ("hand_confidence", -1.0, 0.0),
+        ("hand_confidence", 5.0, 1.0),
     ],
 )
 def test_clamped_coerces_out_of_range_fields(field: str, raw: object, expected: object) -> None:
@@ -109,18 +115,38 @@ def test_clamped_coerces_loose_booleans() -> None:
         high_quality="yes",
         show_preview=0,
         mirror_preview=1,
+        hand_tracking="yes",
     ).clamped()
     assert s.blur_enabled is False
     assert s.high_quality is True
     assert s.show_preview is False
     assert s.mirror_preview is True
+    assert s.hand_tracking is True
+
+
+@pytest.mark.parametrize("raw", ["nope", "maybe", [], {}])
+def test_clamped_falls_back_to_default_on_non_bool_hand_tracking(raw: object) -> None:
+    # _to_bool special-cases bool/int/float (numeric truthiness) and a fixed
+    # set of yes/no strings; anything else falls back to the field default.
+    assert dataclasses.replace(Settings(), hand_tracking=raw).clamped().hand_tracking is False
 
 
 def test_clamped_falls_back_on_garbage_types() -> None:
-    s = dataclasses.replace(Settings(), width="not a number", fps=None, blur_strength=[1]).clamped()
+    s = dataclasses.replace(
+        Settings(),
+        width="not a number",
+        fps=None,
+        blur_strength=[1],
+        hand_tracking=None,
+        max_hands={},
+        hand_confidence=[1, 2],
+    ).clamped()
     assert s.width == 1280
     assert s.fps == 30
     assert s.blur_strength == 50
+    assert s.hand_tracking is False
+    assert s.max_hands == 2
+    assert s.hand_confidence == pytest.approx(0.5)
 
 
 def test_every_backend_id_survives_clamping() -> None:

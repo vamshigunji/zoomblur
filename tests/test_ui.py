@@ -17,10 +17,11 @@ from zoomblur.ui import PreviewWindow
 
 
 class _StubPipeline:
-    """The two attributes :class:`PreviewWindow` actually reads."""
+    """The attributes :class:`PreviewWindow` actually reads."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, fingertips: tuple = ()) -> None:
         self.settings = settings
+        self.fingertips = fingertips
 
     def update_settings(self, **kwargs: Any) -> Settings:
         self.settings = self.settings.replace(**kwargs)
@@ -75,3 +76,69 @@ def test_shade_ignores_an_empty_or_inverted_strip(top: int, bottom: int) -> None
     canvas = np.full((20, 30, 3), 200, dtype=np.uint8)
     PreviewWindow._shade(canvas, top, bottom)
     assert int(canvas.min()) == 200
+
+
+# --------------------------------------------------------------------------- #
+# fingertip overlay
+# --------------------------------------------------------------------------- #
+def test_t_toggles_hand_tracking() -> None:
+    pipeline = _StubPipeline(Settings(hand_tracking=False).clamped())
+    window = PreviewWindow(pipeline)
+
+    assert window._handle_key(ord("t")) is True
+    assert pipeline.settings.hand_tracking is True
+    assert window._handle_key(ord("t")) is True
+    assert pipeline.settings.hand_tracking is False
+
+
+def test_compose_draws_the_fingertips_with_the_mirror_flag() -> None:
+    """The canvas is already flipped when the overlay runs, so the mirror flag
+    must be passed through or every dot lands on the wrong side."""
+    from zoomblur.hands import Fingertips
+
+    hand = Fingertips(tips=((0.25, 0.5),) * 5)
+    pipeline = _StubPipeline(
+        Settings(mirror_preview=True, hand_tracking=True).clamped(), fingertips=(hand,)
+    )
+
+    seen: dict = {}
+
+    def _spy(canvas, hands, *, mirrored=False, radius=6):
+        seen["hands"] = hands
+        seen["mirrored"] = mirrored
+        return canvas
+
+    import zoomblur.overlay as overlay_module
+
+    original = overlay_module.draw_fingertips
+    overlay_module.draw_fingertips = _spy
+    try:
+        window = PreviewWindow(pipeline)
+        window.show_hud = False
+        window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+    finally:
+        overlay_module.draw_fingertips = original
+
+    assert seen["hands"] == (hand,)
+    assert seen["mirrored"] is True
+
+
+def test_compose_skips_drawing_when_tracking_is_off() -> None:
+    from zoomblur.hands import Fingertips
+
+    pipeline = _StubPipeline(
+        Settings(hand_tracking=False, mirror_preview=False).clamped(),
+        fingertips=(Fingertips(tips=((0.5, 0.5),) * 5),),
+    )
+    window = PreviewWindow(pipeline)
+    window.show_hud = False
+
+    canvas = window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+
+    assert not canvas.any()
+
+
+def test_the_legend_mentions_the_tracking_key() -> None:
+    from zoomblur.ui import _LEGEND
+
+    assert "t" in _LEGEND and "track" in _LEGEND
