@@ -10,38 +10,40 @@ ZoomBlur is a virtual webcam that blurs your background. It opens your real came
   │ /dev/video │  1280x720      │  negotiates the closest mode     │
   └────────────┘                └──────────────┬───────────────────┘
                                                │ full-res frame
-                       ┌───────────────────────┴───────────────────┐
-                       │                                           │
-                       ▼ downscale to 256x144                      ▼
-        ┌──────────────────────────────┐          ┌────────────────────────────┐
-        │ segmentation.Segmenter       │          │ effects.blur_background    │
-        │  mediapipe → onnx → null     │          │  downscale 0.5 → gaussian  │
-        └──────────────┬───────────────┘          │  → upscale (8x cheaper)    │
-                       │ raw mask 256x144         └──────────────┬─────────────┘
-                       ▼                                         │ blurred frame
-        ┌──────────────────────────────┐                         │
-        │ segmentation.MaskPostProcessor│                        │
-        │  feather → temporal EMA       │                        │
-        │  → upscale to full res        │                        │
-        └──────────────┬───────────────┘                         │
-                       │ alpha mask, float32 [0,1]               │
-                       └──────────────┬──────────────────────────┘
-                                      ▼
-                        ┌──────────────────────────────┐
-                        │ effects.composite            │
-                        │  sharp*α + blurred*(1-α)     │
-                        └──────────────┬───────────────┘
-                                       │
-                    ┌──────────────────┴──────────────────┐
-                    ▼                                     ▼
-       ┌─────────────────────────┐          ┌──────────────────────────┐
-       │ vcam.VirtualCameraSink  │          │ ui.PreviewWindow         │
-       │  OBS DAL / DirectShow / │          │  HUD + trackbar + keys   │
-       │  v4l2loopback           │          │  (optional, degrades)    │
-       └───────────┬─────────────┘          └──────────────────────────┘
-                   ▼
-          Zoom / Meet / Teams
+                 ┌─────────────────────────────┼─────────────────────────────┐
+                 │                             │                             │
+                 ▼ downscale to 256x144        ▼                             ▼ downscale to 256px wide
+  ┌──────────────────────────────┐  ┌────────────────────────────┐  ┌───────────────────────────┐
+  │ segmentation.Segmenter       │  │ effects.blur_background    │  │ hands.HandTracker          │
+  │  mediapipe → onnx → null     │  │  downscale 0.5 → gaussian  │  │  mediapipe → none          │
+  └──────────────┬───────────────┘  │  → upscale (8x cheaper)    │  └──────────────┬─────────────┘
+                 │ raw mask 256x144  └──────────────┬─────────────┘                 │ fingertips —
+                 ▼                                  │ blurred frame                 │ preview only,
+  ┌──────────────────────────────┐                  │                              │ never reaches
+  │ segmentation.MaskPostProcessor│                 │                              │ vcam below
+  │  feather → temporal EMA       │                 │                              │
+  │  → upscale to full res        │                 │                              │
+  └──────────────┬───────────────┘                  │                              │
+                 │ alpha mask, float32 [0,1]        │                              │
+                 └──────────────┬─────────────────────┘                            │
+                                ▼                                                   │
+                  ┌──────────────────────────────┐                                 │
+                  │ effects.composite            │                                 │
+                  │  sharp*α + blurred*(1-α)     │                                 │
+                  └──────────────┬───────────────┘                                 │
+                                 │                                                  │
+              ┌──────────────────┴──────────────────┐                              │
+              ▼                                     ▼                              │
+ ┌─────────────────────────┐          ┌──────────────────────────┐                 │
+ │ vcam.VirtualCameraSink  │          │ ui.PreviewWindow         │◄─────────────────┘
+ │  OBS DAL / DirectShow / │          │  HUD + trackbar + keys   │
+ │  v4l2loopback           │          │  + fingertip dots        │
+ └───────────┬─────────────┘          └──────────────────────────┘
+             ▼
+    Zoom / Meet / Teams
 ```
+
+The `track` stage's only arrow goes to the preview box — that is the whole point of it: nothing it produces ever reaches the virtual camera, so a clean outgoing feed is structural, not a discipline anyone has to remember.
 
 `pipeline.Pipeline` owns that loop and times every stage; `cli.py` wires it together.
 
@@ -159,6 +161,8 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `--blur N` | 0–100 | Background blur strength. |
 | `--no-blur` | — | Start with the blur disabled (pass-through video). Toggle it back with `b`. |
 | `--backend B` | `auto`, `mediapipe`, `onnx`, `none` | Segmentation backend. `auto` walks mediapipe → onnx → none. |
+| `--track-hands` / `--no-track-hands` | — | Track fingertips and show them in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-track-hands`. |
+| `--max-hands N` | 1–4 | How many hands to track at once (default: 2). |
 | `--no-preview` | — | Do not open the local preview window (stop with Ctrl-C). |
 | `--dry-run` | — | Run the whole pipeline but discard frames instead of publishing them. Needs no virtual-camera backend. |
 | `--config PATH` | path | Config file to read and write instead of the default. |
@@ -178,12 +182,26 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `b` / `B` | Toggle blur on/off. |
 | `+` or `=` | Increase blur strength by 5. |
 | `-` or `_` | Decrease blur strength by 5. |
+| `t` / `T` | Toggle fingertip tracking on/off. |
 | `s` / `S` | Save the current settings to the config file. |
 | `h` / `H` | Toggle the HUD overlay. |
 | **"Blur" trackbar** | Drag to set strength 0–100 live. |
 | Window close button | Quit. |
 
 The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `blur` / `send`), the blur state and strength, and the active segmentation backend. The preview is mirrored by default (it is a mirror, not the outgoing feed — what Zoom sees is un-mirrored); set `mirror_preview` to `false` in the config to turn that off.
+
+### Fingertip tracking
+
+`--track-hands` draws a dot on each detected fingertip in the preview window, up to `--max-hands` hands (default 2, 1–4). It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
+
+It needs both mediapipe and a hand landmark model on disk:
+
+```
+curl -L -o ~/.cache/zoomblur/hand_landmarker.task \
+  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
+`setup.sh` / `setup.ps1` fetch this automatically, the same way they fetch the segmentation model. If the model is missing, or this build of mediapipe can't run the hand graph at all, `--track-hands` shows no dots at all — it never fakes any. Run `zoomblur --check` to see which case you're in.
 
 ---
 
@@ -323,6 +341,7 @@ The suite needs no camera and no virtual-camera backend: `NullSink` and `NullSeg
 | Linux: `/dev/video*` exists but ZoomBlur cannot read your real webcam | Your user is not in the `video` group. | `sudo usermod -aG video $USER`, then log out and back in. |
 | The virtual camera is missing from Zoom's dropdown even though ZoomBlur is running | Zoom enumerated cameras at launch, before the device existed. | Quit Zoom **completely** and relaunch it. Always start ZoomBlur first. |
 | Everything works but the frame rate is poor | See [Performance](#performance). | `zoomblur --benchmark 300` and read the fattest stage. |
+| `--track-hands` is on but I see no dots | Missing `hand_landmarker.task`, mediapipe not installed, or this build of mediapipe can't run the hand graph at all. `NullHandTracker` reports no hands rather than faking any, so this is silent by design. | Run `zoomblur --check` and read the `hand tracking` block — it names which case you're in and how to fix it. |
 
 Anything unexpected: re-run with `-vv` for a full debug log, including the traceback that is normally suppressed.
 
