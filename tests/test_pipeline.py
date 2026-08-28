@@ -462,14 +462,25 @@ def test_the_pipeline_never_mutates_the_caller_settings() -> None:
 # failures
 # --------------------------------------------------------------------------- #
 def test_a_camera_error_mid_run_is_recorded_and_propagated() -> None:
+    """A camera that never comes back still ends the run.
+
+    The pipeline now retries a lost camera (another app grabbed it, USB blip)
+    rather than dying on the first failure, but a permanently dead device must
+    still surface as CameraError once the retries are spent.
+    """
     source = FakeSource(96, 64, fail_at=3)
     pipe, _source, sink, _seg = _pipeline(source=source)
+    pipe.reconnect_delay = 0  # no point sleeping through a doomed ladder
     try:
         with pytest.raises(CameraError):
             pipe.run(max_frames=10)
 
-        assert len(sink.frames) == 3
+        # 3 real frames, then one held frame per recovery attempt: while the
+        # camera is being reopened the sink keeps receiving the last good frame,
+        # so the conferencing app shows a held picture instead of freezing.
         assert pipe.frames_processed == 3
+        assert len(sink.frames) > 3
+        assert all(f.shape == sink.frames[0].shape for f in sink.frames)
         assert isinstance(pipe.last_error, CameraError)
         assert "unplugged" in str(pipe.error_message)
         assert pipe.running is False
@@ -914,3 +925,46 @@ def test_a_flapping_camera_warns_on_every_size_change(caplog) -> None:
 
     warnings = [r for r in caplog.records if "rescaling" in r.getMessage()]
     assert len(warnings) == 2, f"expected a warning per change, got {len(warnings)}"
+
+def test_a_camera_that_comes_back_keeps_the_stream_alive() -> None:
+    """A blip must not end the run, and must not drop the virtual camera.
+
+    Tearing down the sink on a camera failure made the device vanish from
+    Zoom's menu mid-meeting, so recovery is source-scoped.
+    """
+    settings = _settings(width=320, height=240)
+    clamped = settings.clamped()
+
+    class BlipSource(FakeSource):
+        """Fails once, then recovers when reopened."""
+
+        def __init__(self, *a: object, **k: object) -> None:
+            super().__init__(*a, **k)  # type: ignore[arg-type]
+            self.reads = 0
+            self.reopened = 0
+            self._opens_at_start = 1  # start() opens once before any failure
+
+        def read(self) -> np.ndarray:
+            self.reads += 1
+            if self.reads >= 3 and self.reopened <= self._opens_at_start:
+                raise CameraError("camera was unplugged")
+            return super().read()
+
+        def open(self) -> None:
+            self.reopened += 1
+
+    source = BlipSource(clamped.width, clamped.height)
+    sink = StrictSink(clamped.width, clamped.height)
+    pipe = Pipeline(settings, source=source, sink=sink, segmenter=CountingSegmenter())
+    pipe.reconnect_delay = 0
+    pipe.start()
+    opens_after_start = source.reopened  # start() opens it once
+    try:
+        pipe.run(max_frames=8)  # must not raise
+    finally:
+        pipe.close()
+
+    assert source.reopened > opens_after_start, "the camera was never REopened"
+    assert pipe.frames_processed == 8
+    assert pipe.last_error is None, "a recovered error must be cleared"
+    assert sink is pipe._sink, "the sink must survive a camera failure"

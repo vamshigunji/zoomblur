@@ -22,6 +22,7 @@ Design contract
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -52,6 +53,9 @@ _MAX_CONSECUTIVE_FAILURES: int = 60
 
 #: Seconds between two "frame failed" warnings for the same cause.
 _FAILURE_LOG_INTERVAL: float = 2.0
+#: Consecutive camera recoveries before giving up. A camera that reopens but
+#: never delivers is unplugged, not blipping.
+_MAX_RECOVERIES: int = 3
 
 _STAGES: tuple[str, ...] = ("capture", "segment", "blur", "send", "total")
 
@@ -266,6 +270,13 @@ class Pipeline:
         self._last_conform_size: tuple[int, int] | None = None
         #: Geometry the sink was actually opened at; frames must match it.
         self._output_geometry: tuple[int, int] | None = None
+        #: Last frame sent, replayed while the camera is being reopened.
+        self._last_good_frame: np.ndarray | None = None
+        #: Consecutive recovery attempts; reset by any healthy frame.
+        self._recoveries = 0
+        #: Initial backoff between reopen attempts, doubling to 2s. Zero it in
+        #: tests so a dead-camera case does not sleep through the retry ladder.
+        self.reconnect_delay = 0.25
         self._stats = Stats()
         self._stop_event = threading.Event()
         self._started = False
@@ -454,6 +465,15 @@ class Pipeline:
                 except self._camera_error as exc:
                     self._record_error(exc)
                     logger.debug("Camera failure: %s", exc, exc_info=True)
+                    # Source-scoped recovery: the SINK must survive, or the
+                    # virtual camera disappears from Zoom's menu mid-meeting and
+                    # the user has to re-pick it. Losing the camera for a moment
+                    # (another app grabbed it, USB blip) is normal, not fatal.
+                    self._recoveries += 1
+                    if self._recoveries <= _MAX_RECOVERIES and self._reopen_source():
+                        self.last_error = None
+                        self.error_message = None
+                        continue
                     self._release()
                     raise
                 except self._vcam_error as exc:
@@ -611,6 +631,8 @@ class Pipeline:
         t_blur = time.perf_counter()
 
         sink.send(outgoing)
+        self._last_good_frame = outgoing
+        self._recoveries = 0
         t_send = time.perf_counter()
 
         self._drain_retired()
@@ -905,6 +927,52 @@ class Pipeline:
                 except Exception:  # noqa: BLE001
                     logger.debug("Mask post-processor reset failed", exc_info=True)
         self._started = False
+
+    def _reopen_source(self, attempts: int = 4) -> bool:
+        """Reopen just the camera, with backoff. True if it came back.
+
+        CameraSource.open() already closes first, so it is safe to call again.
+        While retrying we keep sending the last good frame so the conferencing
+        app sees a held picture rather than a frozen-then-dead stream.
+        """
+        source = self._source
+        if source is None or self._stop_event.is_set():
+            return False
+        delay = self.reconnect_delay
+        for attempt in range(1, attempts + 1):
+            if self._stop_event.is_set():
+                return False
+            self._hold_last_frame()
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+            try:
+                source.open()
+            except Exception as exc:  # noqa: BLE001 - any failure means retry
+                logger.debug("Reopen attempt %d failed: %s", attempt, exc)
+                continue
+            logger.info("Camera recovered after %d attempt(s)", attempt)
+            self._post_reset()
+            return True
+        logger.debug("Camera did not come back after %d attempts", attempts)
+        return False
+
+    def _hold_last_frame(self) -> None:
+        """Re-send the last good frame so the virtual camera keeps ticking."""
+        sink, frame = self._sink, self._last_good_frame
+        if sink is None or frame is None:
+            return
+        try:
+            sink.send(frame)
+        except Exception:  # noqa: BLE001 - never let holding kill recovery
+            logger.debug("Could not hold the last frame", exc_info=True)
+
+    def _post_reset(self) -> None:
+        """Drop temporal mask state so a recovered camera does not ghost."""
+        post = self._post
+        reset = getattr(post, "reset", None) if post is not None else None
+        if reset is not None:
+            with contextlib.suppress(Exception):
+                reset()
 
     def _record_error(self, exc: BaseException) -> None:
         self.last_error = exc
