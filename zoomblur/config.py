@@ -49,6 +49,8 @@ _MAX_INFERENCE: Final[int] = 640
 _MIN_FEATHER: Final[int] = 1
 _MAX_FEATHER: Final[int] = 31
 _MAX_SMOOTHING: Final[float] = 0.95
+_MIN_HANDS: Final[int] = 1
+_MAX_HANDS: Final[int] = 4
 
 _APP_DIR_NAME: Final[str] = "zoomblur"
 _CONFIG_FILE_NAME: Final[str] = "config.json"
@@ -129,6 +131,11 @@ class Settings:
     show_preview: bool = True
     mirror_preview: bool = True
 
+    # -- fingertip tracking (preview-only; see docs/superpowers/specs) ------
+    hand_tracking: bool = False
+    max_hands: int = 2
+    hand_confidence: float = 0.5
+
     # -- validation -----------------------------------------------------
     def clamped(self) -> "Settings":
         """Return a copy with every field coerced into a legal range."""
@@ -175,6 +182,11 @@ class Settings:
             high_quality=_to_bool(self.high_quality, defaults["high_quality"]),
             show_preview=_to_bool(self.show_preview, defaults["show_preview"]),
             mirror_preview=_to_bool(self.mirror_preview, defaults["mirror_preview"]),
+            hand_tracking=_to_bool(self.hand_tracking, defaults["hand_tracking"]),
+            max_hands=_clamp_int(self.max_hands, _MIN_HANDS, _MAX_HANDS, defaults["max_hands"]),
+            hand_confidence=_clamp_float(
+                self.hand_confidence, 0.0, 1.0, defaults["hand_confidence"]
+            ),
         )
 
     # -- serialisation --------------------------------------------------
