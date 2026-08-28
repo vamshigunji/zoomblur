@@ -601,3 +601,73 @@ def test_check_reports_hand_tracking(capsys, tmp_path, monkeypatch) -> None:
     _cmd_check()
     out = capsys.readouterr().out
     assert "hand tracking" in out
+
+
+def test_check_probes_hand_backends_deeply(monkeypatch, tmp_path) -> None:
+    """I2: --check must ask for the deep (out-of-process) probe.
+
+    The ledger records this as a MUST: the cheap form (deep=False) can return
+    ['mediapipe', 'none'] on a machine whose mediapipe build aborts, while the
+    deep form correctly returns ['none'] -- the cheap one would have --check
+    confidently advertise a backend that kills the process.  "hand tracking"
+    appearing in the output is unconditional text and cannot prove this;
+    assert the call itself instead.
+    """
+    import importlib.util
+
+    import zoomblur.hands as hands_module
+    from zoomblur.cli import _cmd_check
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    # Keep this hermetic and fast regardless of whether mediapipe is actually
+    # installed on the machine running the suite.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    calls: list[bool] = []
+
+    def fake_available_hand_backends(*, deep: bool = False) -> list[str]:
+        calls.append(deep)
+        return ["none"]
+
+    monkeypatch.setattr(hands_module, "available_hand_backends", fake_available_hand_backends)
+    _cmd_check()
+    assert calls == [True]
+
+
+def test_hand_hint_when_mediapipe_is_absent() -> None:
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(False, None, False))
+    assert "pip install" in lines
+    assert "reinstall" not in lines.lower()
+
+
+def test_hand_hint_when_the_model_is_missing() -> None:
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(True, None, False))
+    assert "hand_landmarker.task" in lines
+    assert "install mediapipe" not in lines  # they already have it
+
+
+def test_hand_hint_when_the_probe_says_the_build_is_broken() -> None:
+    """I1: distinguishes 'this build crashes' from 'not installed'.
+
+    Reproduces the exact case the reviewer found live: mediapipe installed,
+    model cached, and the safety probe says the build aborts.  The hint must
+    say the build is broken plainly, not repeat the install/model fix the
+    user has already done.
+    """
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), False))
+    assert "crashes" in lines
+    assert "pip install" not in lines
+    assert "Drop hand_landmarker.task" not in lines
+
+
+def test_hand_hint_when_everything_works() -> None:
+    from zoomblur.cli import _hand_hint
+
+    assert _hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), True) == []

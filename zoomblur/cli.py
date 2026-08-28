@@ -389,6 +389,47 @@ def _segmentation_hint(backends: Sequence[str]) -> list[str]:
     return lines
 
 
+def _hand_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> list[str]:
+    """Explain a hand-backend list that offers nothing but ``none``.
+
+    Mirrors :func:`_segmentation_hint`, but hand tracking has a third cause
+    ``_segmentation_hint`` doesn't: mediapipe importable, model cached, and
+    still unusable because the safety probe found this build's hand graph
+    aborts the process (see :func:`zoomblur.hands.mediapipe_hands_is_safe`).
+    That case must say so plainly rather than repeat the install/model fix
+    the user has already done — telling someone to reinstall what they have
+    is exactly the confused debugging session ``--check`` exists to prevent.
+    """
+    note = [
+        "note        : fingertip tracking is unavailable, so --track-hands",
+        "              will show no dots at all (it never fakes any).",
+    ]
+    if not installed:
+        return note + [
+            "fix         : install mediapipe with:",
+            f'                pip install "{PROG}[mediapipe]"',
+        ]
+    if model is None:
+        from zoomblur.hands import ENV_HAND_MODEL  # noqa: PLC0415
+        from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+        return note + [
+            "fix         : mediapipe is installed but has no model. Drop",
+            f"              hand_landmarker.task into {cache_dir()}",
+            f"              (or point {ENV_HAND_MODEL} at one).",
+        ]
+    if not safe:
+        return note + [
+            "fix         : none available here -- mediapipe is installed and the",
+            "              model is cached, but this mediapipe build's hand",
+            "              tracker crashes this Python process (the safety probe",
+            "              caught it before it could take the camera down).",
+            "              Reinstalling mediapipe or the model will not help; a",
+            "              different mediapipe/platform build might.",
+        ]
+    return []
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -443,7 +484,9 @@ def _cmd_check() -> int:
 
     _out("hand tracking")
     try:
-        from zoomblur.hands import ENV_HAND_MODEL, available_hand_backends  # noqa: PLC0415
+        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+        from zoomblur.hands import available_hand_backends  # noqa: PLC0415
 
         # deep=True: the cheap default only checks that mediapipe is importable
         # and a model file is on disk, which is not enough here. On some builds
@@ -459,14 +502,16 @@ def _cmd_check() -> int:
     else:
         _out(f"  backends    : {', '.join(hand_backends)}")
         if "mediapipe" not in hand_backends:
-            from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+            from zoomblur.hands import find_hand_model, mediapipe_hands_is_safe  # noqa: PLC0415
 
-            _out("  note        : fingertip tracking is unavailable, so --track-hands")
-            _out("                will show no dots at all (it never fakes any).")
-            _out("  fix         : drop hand_landmarker.task into")
-            _out(f"                {cache_dir()}")
-            _out(f"                (or point {ENV_HAND_MODEL} at one), and make sure")
-            _out(f'                mediapipe is installed: pip install "{PROG}[mediapipe]"')
+            try:
+                installed = importlib.util.find_spec("mediapipe") is not None
+            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+                installed = False
+            model = find_hand_model() if installed else None
+            safe = mediapipe_hands_is_safe(model) if installed and model is not None else False
+            for line in _hand_hint(installed, model, safe):
+                _out(f"  {line}")
     _out("")
 
     if available:
