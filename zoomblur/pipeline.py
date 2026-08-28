@@ -204,7 +204,7 @@ class Stats:
         if not self._samples:
             return "no frames yet"
         parts = [f"{self.fps:5.1f} fps"]
-        for name in ("capture", "segment", "track", "blur", "send"):
+        for name in _STAGES[:-1]:  # everything but "total", which gets its own field below
             parts.append(f"{name[:3]} {self.stage(name)['mean']:4.1f}")
         total = self.stage("total")
         parts.append(f"total {total['mean']:4.1f}ms (p95 {total['p95']:4.1f})")
@@ -476,13 +476,27 @@ class Pipeline:
         # construction time, so honouring them means rebuilding it.  Turning
         # tracking on for the first time builds one lazily here rather than at
         # start(), so a session that never enables it never pays for the model.
-        retrack = (
+        # Gated on new.hand_tracking: a disabled feature must never build a
+        # tracker, whatever else changed in the same call.
+        retrack = new.hand_tracking and (
             old.max_hands != new.max_hands
             or old.hand_confidence != new.hand_confidence
-            or (new.hand_tracking and not old.hand_tracking)
+            or not old.hand_tracking
         )
         if retrack and self._owns_hand_tracker and self._started:
             self._rebuild_hand_tracker(new)
+        elif old.hand_tracking and not new.hand_tracking and self._owns_hand_tracker:
+            # Toggling off retires the tracker (existing _retired hand-off,
+            # never closed inline: the loop thread may be inside track()
+            # right now) rather than closing it -- see _rebuild_hand_tracker.
+            with self._lock:
+                old_tracker = self._hand_tracker
+                self._hand_tracker = None
+                if old_tracker is not None:
+                    self._retired.append(old_tracker)
+            if old_tracker is not None and not self._running:
+                # Nobody is going to reach _drain_retired(); do it ourselves.
+                self._drain_retired()
 
         return new
 
@@ -658,10 +672,15 @@ class Pipeline:
 
         # Tracking reads the sharp captured frame and never writes to it, which
         # is what keeps the outgoing feed clean by construction.  It is
-        # independent of blur_enabled: you can track with the blur off.
+        # independent of blur_enabled: you can track with the blur off.  The
+        # tracker gets a copy, not `frame` itself: real trackers are read-only,
+        # but with blur off `output = frame` below hands the same array to the
+        # sink, so a tracker that ever wrote to its input would leak straight
+        # through -- the copy makes that structurally impossible, not just
+        # something the real backends happen to honour.
         t_track = t_segment
         if settings.hand_tracking and tracker is not None:
-            self._fingertips = self._track_quietly(tracker, frame)
+            self._fingertips = self._track_quietly(tracker, frame.copy())
             t_track = time.perf_counter()
 
         if mask is not None:
@@ -893,8 +912,11 @@ class Pipeline:
             old = self._hand_tracker if self._owns_hand_tracker else None
             self._hand_tracker = new
             self._owns_hand_tracker = True
-            if old is not None:
+            if old is not None and old is not new:
                 self._retired.append(old)
+        if old is not None and old is not new and not self._running:
+            # Nobody is going to reach _drain_retired(); do it ourselves.
+            self._drain_retired()
         logger.debug(
             "Hand tracker rebuilt (max_hands=%d, confidence=%.2f)",
             settings.max_hands,

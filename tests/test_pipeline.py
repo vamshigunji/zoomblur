@@ -1115,6 +1115,23 @@ def test_turning_tracking_on_mid_run_builds_a_tracker() -> None:
         pipeline.run(max_frames=1)
 
 
+def test_update_settings_does_not_build_a_tracker_while_tracking_is_off() -> None:
+    """I3(a): a disabled feature must never build a tracker on the frame-loop
+    thread, whatever else changes in the same update_settings() call.
+    """
+    pipeline = Pipeline(
+        Settings(width=96, height=64, hand_tracking=False).clamped(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+        assert pipeline.hand_tracker is None
+        pipeline.update_settings(max_hands=4)
+        assert pipeline.hand_tracker is None
+
+
 def test_changing_max_hands_retires_the_old_tracker() -> None:
     pipeline = Pipeline(
         _tracking_settings(max_hands=2),
@@ -1125,31 +1142,61 @@ def test_changing_max_hands_retires_the_old_tracker() -> None:
     with pipeline:
         pipeline.run(max_frames=1)
         first = pipeline.hand_tracker
+        pipeline._running = True  # pretend a loop thread is live, like the segmenter test
         pipeline.update_settings(max_hands=4)
         assert first in pipeline._retired  # retired, not closed inline on this thread
+        pipeline._running = False
         pipeline.run(max_frames=1)
         assert pipeline.hand_tracker is not first
 
 
-def test_tracking_does_not_change_the_outgoing_frame() -> None:
+def test_turning_tracking_off_retires_the_tracker() -> None:
+    """I3(b): toggling tracking off retires the tracker through the existing
+    _retired hand-off (never closed inline on this thread), mirroring
+    test_changing_max_hands_retires_the_old_tracker above.
+    """
+    pipeline = Pipeline(
+        _tracking_settings(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+    )
+    with pipeline:
+        pipeline.run(max_frames=1)
+        first = pipeline.hand_tracker
+        assert first is not None
+        pipeline._running = True  # pretend a loop thread is live
+        pipeline.update_settings(hand_tracking=False)
+        assert pipeline.hand_tracker is None
+        assert first in pipeline._retired  # retired, not closed inline on this thread
+        pipeline._running = False
+        pipeline._drain_retired()
+        assert pipeline._retired == []
+
+
+@pytest.mark.parametrize("blur_enabled", [True, False])
+def test_tracking_does_not_change_the_outgoing_frame(blur_enabled: bool) -> None:
     """The spec's load-bearing promise: the tracker reads, never writes.
 
     Nobody in the meeting may see anything. Run the same seeded source twice —
-    tracking off, then on with a tracker returning real fingertips — and require
-    the frames that reached the sink to be byte-identical.
+    tracking off, then on with a tracker that *writes* into the frame it is
+    handed — and require the frames that reached the sink to be
+    byte-identical, with blur on or off.  Real trackers never write to their
+    input, but this test does not trust that -- it proves the pipeline
+    protects the outgoing frame regardless (see I5 in the final review: with
+    blur off, ``output = frame`` is the exact array a writing tracker was
+    handed, so a fake that never writes cannot catch a pipeline that fails to
+    isolate it).
     """
-    from zoomblur.hands import Fingertips
-
-    hand = (Fingertips(tips=((0.5, 0.5),) * 5),)
     frames: dict[bool, list[np.ndarray]] = {}
     for tracking in (False, True):
         sink = FakeSink()
         pipeline = Pipeline(
-            Settings(width=96, height=64, hand_tracking=tracking).clamped(),
+            Settings(width=96, height=64, hand_tracking=tracking, blur_enabled=blur_enabled).clamped(),
             source=FakeSource(96, 64),
             sink=sink,
             segmenter=CountingSegmenter(),
-            hand_tracker=FakeHandTracker(hand),
+            hand_tracker=FakeHandTracker(writes=True),
         )
         with pipeline:
             pipeline.run(max_frames=2)
