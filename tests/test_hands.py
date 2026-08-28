@@ -8,6 +8,8 @@ Nothing here imports ``mediapipe``.  The adapter tests install a fake into
 from __future__ import annotations
 
 import dataclasses
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -150,3 +152,235 @@ def test_available_hand_backends_always_offers_none_last(monkeypatch, tmp_path) 
     # No model in the empty cache dir, so mediapipe must not be advertised:
     # --check promising a backend that then fails is worse than no --check.
     assert "mediapipe" not in backends
+
+
+# --------------------------------------------------------------------------- #
+# MediaPipeHandTracker, against a fake mediapipe
+# --------------------------------------------------------------------------- #
+class _FakeLandmark:
+    def __init__(self, x: float, y: float) -> None:
+        self.x = x
+        self.y = y
+        self.z = 0.0
+
+
+class _FakeCategory:
+    def __init__(self, name: str, score: float) -> None:
+        self.category_name = name
+        self.score = score
+
+
+class _FakeResult:
+    def __init__(self, hand_landmarks, handedness) -> None:
+        self.hand_landmarks = hand_landmarks
+        self.handedness = handedness
+
+
+class _FakeLandmarker:
+    """Records every call so tests can assert on timestamps and teardown."""
+
+    def __init__(self, result) -> None:
+        self.result = result
+        self.timestamps: list[int] = []
+        self.closed = 0
+
+    def detect_for_video(self, image, timestamp_ms):
+        self.timestamps.append(int(timestamp_ms))
+        return self.result
+
+    def close(self) -> None:
+        self.closed = 1
+
+
+def _install_fake_mediapipe(monkeypatch, result, landmarker_box: list) -> None:
+    """Build a minimal fake ``mediapipe`` package and inject it into
+    ``sys.modules``, so :class:`MediaPipeHandTracker` can be exercised without
+    the real dependency installed.
+    """
+
+    class _RunningMode:
+        VIDEO = "VIDEO"
+
+    class _HandLandmarkerOptions:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    class _HandLandmarker:
+        @staticmethod
+        def create_from_options(options):
+            landmarker = _FakeLandmarker(result)
+            landmarker.options = options
+            landmarker_box.append(landmarker)
+            return landmarker
+
+    vision = types.ModuleType("mediapipe.tasks.python.vision")
+    vision.RunningMode = _RunningMode
+    vision.HandLandmarkerOptions = _HandLandmarkerOptions
+    vision.HandLandmarker = _HandLandmarker
+
+    class _BaseOptions:
+        def __init__(self, model_asset_path=None) -> None:
+            self.model_asset_path = model_asset_path
+
+    mp_python = types.ModuleType("mediapipe.tasks.python")
+    mp_python.BaseOptions = _BaseOptions
+    mp_python.vision = vision
+
+    tasks = types.ModuleType("mediapipe.tasks")
+    tasks.python = mp_python
+
+    mp = types.ModuleType("mediapipe")
+
+    class _ImageFormat:
+        SRGB = "srgb"
+
+    class _Image:
+        def __init__(self, image_format=None, data=None) -> None:
+            self.image_format = image_format
+            self.data = data
+
+    mp.ImageFormat = _ImageFormat
+    mp.Image = _Image
+    mp.tasks = tasks
+
+    monkeypatch.setitem(sys.modules, "mediapipe", mp)
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks", tasks)
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", mp_python)
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python.vision", vision)
+
+
+def _twenty_one_landmarks() -> list:
+    """21 landmarks whose coordinates encode their own index, so a test can
+    prove exactly which five survived the reduction."""
+    return [_FakeLandmark(i / 100.0, i / 200.0) for i in range(21)]
+
+
+def test_mediapipe_tracker_keeps_only_the_five_fingertip_landmarks(
+    tmp_path, monkeypatch
+) -> None:
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult(
+        [_twenty_one_landmarks()],
+        [[_FakeCategory("Left", 0.97)]],
+    )
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    hands = tracker.track(make_frame(320, 240))
+    tracker.close()
+
+    assert len(hands) == 1
+    # Indices 4, 8, 12, 16, 20 -> (index / 100, index / 200).
+    assert hands[0].tips == (
+        (0.04, 0.02),
+        (0.08, 0.04),
+        (0.12, 0.06),
+        (0.16, 0.08),
+        (0.20, 0.10),
+    )
+    assert hands[0].handedness == "Left"
+    assert hands[0].score == pytest.approx(0.97)
+
+
+def test_mediapipe_tracker_returns_empty_tuple_when_no_hand_landmarks(
+    tmp_path, monkeypatch
+) -> None:
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult([], [])
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    hands = tracker.track(make_frame(96, 64))
+    tracker.close()
+    assert hands == ()
+
+
+def test_mediapipe_timestamps_are_strictly_increasing_across_frames(
+    tmp_path, monkeypatch
+) -> None:
+    """MediaPipe's VIDEO mode rejects a timestamp that does not strictly increase."""
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult([_twenty_one_landmarks()], [[_FakeCategory("Right", 0.5)]])
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    frame = make_frame(96, 64)
+    for _ in range(5):
+        tracker.track(frame)
+    tracker.close()
+
+    stamps = box[0].timestamps
+    assert len(stamps) == 5
+    assert all(b > a for a, b in zip(stamps, stamps[1:]))
+
+
+def test_mediapipe_handedness_falls_back_to_unknown(tmp_path, monkeypatch) -> None:
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult([_twenty_one_landmarks()], [])  # no handedness reported
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    hands = tracker.track(make_frame(96, 64))
+    tracker.close()
+    assert hands[0].handedness == "Unknown"
+
+
+def test_mediapipe_skips_a_hand_with_too_few_landmarks(tmp_path, monkeypatch) -> None:
+    """A truncated result must be dropped, not indexed off the end."""
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult([[_FakeLandmark(0.1, 0.1)] * 5], [[_FakeCategory("Left", 0.9)]])
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    assert tracker.track(make_frame(96, 64)) == ()
+    tracker.close()
+
+
+def test_mediapipe_tracker_raises_importerror_without_a_model(
+    tmp_path, monkeypatch
+) -> None:
+    from zoomblur.hands import MediaPipeHandTracker
+
+    result = _FakeResult([], [])
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+
+    with pytest.raises(ImportError):
+        MediaPipeHandTracker()
+
+
+def test_mediapipe_close_is_idempotent(tmp_path, monkeypatch) -> None:
+    from zoomblur.hands import MediaPipeHandTracker
+
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"fake")
+    result = _FakeResult([], [])
+    box: list = []
+    _install_fake_mediapipe(monkeypatch, result, box)
+
+    tracker = MediaPipeHandTracker(model_path=model)
+    tracker.close()
+    tracker.close()
+    assert box[0].closed == 1

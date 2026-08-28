@@ -244,3 +244,159 @@ class NullHandTracker:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"NullHandTracker(fake={self.fake})"
+
+
+class MediaPipeHandTracker:
+    """MediaPipe's ``tasks.vision.HandLandmarker`` in VIDEO mode.
+
+    Needs a cached ``hand_landmarker.task`` model already on disk
+    (``$ZOOMBLUR_HAND_MODEL`` or ``~/.cache/zoomblur``); nothing is ever
+    downloaded. Frames are downscaled to :data:`_INFERENCE_WIDTH` *preserving
+    aspect ratio*, which is what makes MediaPipe's normalized output equally
+    valid against the full frame — no rescaling on the way out.
+
+    Raises
+    ------
+    ImportError
+        If ``mediapipe`` is not installed, no model file is found, or the
+        landmarker cannot be constructed. :func:`create_hand_tracker` treats
+        this as "step down the chain".
+    """
+
+    name: str = "mediapipe"
+
+    def __init__(
+        self,
+        *,
+        max_hands: int = 2,
+        confidence: float = 0.5,
+        model_path: str | os.PathLike[str] | None = None,
+        inference_width: int = _INFERENCE_WIDTH,
+    ) -> None:
+        self.max_hands = _clamp_hands(max_hands)
+        self.confidence = _clamp_confidence(confidence)
+        self.inference_width = max(64, min(1024, int(inference_width)))
+        self._small: np.ndarray | None = None
+        self._rgb: np.ndarray | None = None
+        self._frame_index = 0
+        self._closed = False
+        self._landmarker: Any = None
+
+        try:
+            import mediapipe as mp  # noqa: PLC0415 - deliberately lazy
+        except Exception as exc:  # noqa: BLE001 - mediapipe can fail loudly on import
+            raise ImportError(f"mediapipe is not usable: {exc}") from exc
+        self._mp = mp
+
+        model = pathlib.Path(model_path).expanduser() if model_path is not None else find_hand_model()
+        if model is None or not model.is_file():
+            from zoomblur.segmentation import cache_dir  # noqa: PLC0415 - sibling helper, deliberate
+
+            raise ImportError(
+                "no hand landmarker model found; put hand_landmarker.task in "
+                f"{cache_dir()} or point {ENV_HAND_MODEL} at one"
+            )
+        self.model_path = model
+        self._landmarker = self._build(mp, model)
+        logger.info("Hand tracker: mediapipe (%s, max_hands=%d)", model.name, self.max_hands)
+
+    # -- construction helpers ----------------------------------------------- #
+    def _build(self, mp: Any, model: pathlib.Path) -> Any:
+        """Instantiate ``vision.HandLandmarker`` in VIDEO mode."""
+        from mediapipe.tasks import python as mp_python  # noqa: PLC0415
+        from mediapipe.tasks.python import vision  # noqa: PLC0415
+
+        options = vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(model)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=self.max_hands,
+            min_hand_detection_confidence=self.confidence,
+            min_hand_presence_confidence=self.confidence,
+            min_tracking_confidence=self.confidence,
+        )
+        return vision.HandLandmarker.create_from_options(options)
+
+    # -- hot path ------------------------------------------------------------ #
+    def track(self, frame_bgr: np.ndarray) -> tuple[Fingertips, ...]:
+        _validate_bgr(frame_bgr)
+        assert self._landmarker is not None
+
+        small = self._downscaled(frame_bgr)
+        rgb = self._to_rgb(small)
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        # Frame counter, not wall clock: MediaPipe's VIDEO mode rejects a
+        # timestamp that does not strictly increase, and a wall clock can
+        # repeat (a coarse timer) or go backwards (an NTP step).
+        self._frame_index += 1
+        result = self._landmarker.detect_for_video(
+            image, self._frame_index * _TIMESTAMP_STEP_MS
+        )
+        return self._to_fingertips(result)
+
+    def _downscaled(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Resize down to ``inference_width`` into a reusable buffer, keeping aspect."""
+        height, width = frame_bgr.shape[:2]
+        if width <= self.inference_width:
+            return frame_bgr
+        target_w = self.inference_width
+        target_h = max(1, int(round(height * target_w / width)))
+        buf = self._small
+        if buf is None or buf.shape != (target_h, target_w, 3) or buf.dtype != frame_bgr.dtype:
+            buf = np.empty((target_h, target_w, 3), dtype=frame_bgr.dtype)
+            self._small = buf
+        cv2.resize(frame_bgr, (target_w, target_h), dst=buf, interpolation=cv2.INTER_AREA)
+        return buf
+
+    def _to_rgb(self, small_bgr: np.ndarray) -> np.ndarray:
+        """BGR -> contiguous uint8 RGB in a reusable buffer (mediapipe wants RGB)."""
+        height, width = small_bgr.shape[:2]
+        buf = self._rgb
+        if buf is None or buf.shape != (height, width, 3):
+            buf = np.empty((height, width, 3), dtype=np.uint8)
+            self._rgb = buf
+        cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB, dst=buf)
+        return buf
+
+    def _to_fingertips(self, result: Any) -> tuple[Fingertips, ...]:
+        """Reduce MediaPipe's 21 landmarks per hand down to the five fingertips."""
+        hand_landmarks = getattr(result, "hand_landmarks", None) or []
+        handedness = getattr(result, "handedness", None) or []
+        out: list[Fingertips] = []
+        for position, landmarks in enumerate(hand_landmarks):
+            if len(landmarks) <= _LANDMARK_TIPS[-1]:
+                logger.debug("Skipping a hand with only %d landmarks", len(landmarks))
+                continue
+            tips = tuple(
+                (_clamp01(landmarks[i].x), _clamp01(landmarks[i].y)) for i in _LANDMARK_TIPS
+            )
+            label = "Unknown"
+            score = 0.0
+            if position < len(handedness) and handedness[position]:
+                category = handedness[position][0]
+                label = str(getattr(category, "category_name", "") or "Unknown")
+                score = float(getattr(category, "score", 0.0) or 0.0)
+            out.append(Fingertips(tips=tips, handedness=label, score=score))
+        return tuple(out)
+
+    # -- teardown ------------------------------------------------------------ #
+    def close(self) -> None:
+        """Release the native graph. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        landmarker, self._landmarker = self._landmarker, None
+        if landmarker is None:
+            return
+        try:
+            landmarker.close()
+        except Exception:  # noqa: BLE001 - teardown must never propagate
+            logger.debug("%s: error while closing landmarker", self.name, exc_info=True)
+
+    def __enter__(self) -> "MediaPipeHandTracker":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"MediaPipeHandTracker(max_hands={self.max_hands}, width={self.inference_width})"
