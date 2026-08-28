@@ -319,7 +319,8 @@ class MediaPipeHandTracker:
     # -- hot path ------------------------------------------------------------ #
     def track(self, frame_bgr: np.ndarray) -> tuple[Fingertips, ...]:
         _validate_bgr(frame_bgr)
-        assert self._landmarker is not None
+        if self._landmarker is None:  # pragma: no cover - closed tracker
+            return ()
 
         small = self._downscaled(frame_bgr)
         rgb = self._to_rgb(small)
@@ -357,8 +358,14 @@ class MediaPipeHandTracker:
         cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB, dst=buf)
         return buf
 
-    def _to_fingertips(self, result: Any) -> tuple[Fingertips, ...]:
-        """Reduce MediaPipe's 21 landmarks per hand down to the five fingertips."""
+    @staticmethod
+    def _to_fingertips(result: Any) -> tuple[Fingertips, ...]:
+        """Reduce MediaPipe's 21 landmarks per hand down to the five fingertips.
+
+        This is where "just fingertips" stops being a rendering choice and
+        becomes a contract: the other sixteen landmarks never leave this
+        function, so nothing downstream can start depending on knuckles.
+        """
         hand_landmarks = getattr(result, "hand_landmarks", None) or []
         handedness = getattr(result, "handedness", None) or []
         out: list[Fingertips] = []
