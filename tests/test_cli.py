@@ -514,3 +514,54 @@ def test_a_publishing_benchmark_respects_the_lock() -> None:
         with pytest.raises(SystemExit):
             with cli._instance_guard(False, needed=True):
                 pass
+
+
+# --------------------------------------------------------------------------- #
+# hand tracking flags
+# --------------------------------------------------------------------------- #
+def test_track_hands_flag_turns_tracking_on() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args(["--track-hands"])
+    settings = _apply_overrides(Settings().clamped(), args)
+    assert settings.hand_tracking is True
+
+
+def test_no_track_hands_flag_turns_tracking_off() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args(["--no-track-hands"])
+    saved = Settings(hand_tracking=True).clamped()
+    assert _apply_overrides(saved, args).hand_tracking is False
+
+
+def test_tracking_is_untouched_when_neither_flag_is_given() -> None:
+    """Like --preview, the flag is persisted, so absence must mean 'keep'."""
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args([])
+    saved = Settings(hand_tracking=True).clamped()
+    assert _apply_overrides(saved, args).hand_tracking is True
+
+
+def test_max_hands_flag_is_range_checked() -> None:
+    import pytest
+
+    from zoomblur.cli import build_parser
+
+    assert build_parser().parse_args(["--max-hands", "3"]).max_hands == 3
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--max-hands", "9"])
+
+
+def test_check_reports_hand_tracking(capsys, tmp_path, monkeypatch) -> None:
+    from zoomblur.cli import _cmd_check
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    _cmd_check()
+    out = capsys.readouterr().out
+    assert "hand tracking" in out

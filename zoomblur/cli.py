@@ -201,6 +201,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="segmentation backend to use",
     )
+    effect.add_argument(
+        "--track-hands",
+        dest="track_hands",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "track fingertips and show them in the preview window (default: "
+            "off). The dots are local only - they are never sent to the virtual "
+            "camera, so nobody in the call sees them. Persisted like every "
+            "other setting, so --no-track-hands is how you turn it back off"
+        ),
+    )
+    effect.add_argument(
+        "--max-hands",
+        type=_ranged_int(1, 4),
+        default=None,
+        metavar="1-4",
+        help="how many hands to track at once (default: 2)",
+    )
 
     output = parser.add_argument_group("output")
     output.add_argument(
@@ -283,6 +302,10 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["segmentation_backend"] = args.backend
     if args.preview is not None:
         overrides["show_preview"] = args.preview
+    if args.track_hands is not None:
+        overrides["hand_tracking"] = args.track_hands
+    if args.max_hands is not None:
+        overrides["max_hands"] = args.max_hands
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()
@@ -416,6 +439,34 @@ def _cmd_check() -> int:
         _out(f"  backends    : {', '.join(backends) if backends else 'none'}")
         for line in _segmentation_hint(backends):
             _out(f"  {line}")
+    _out("")
+
+    _out("hand tracking")
+    try:
+        from zoomblur.hands import ENV_HAND_MODEL, available_hand_backends  # noqa: PLC0415
+
+        # deep=True: the cheap default only checks that mediapipe is importable
+        # and a model file is on disk, which is not enough here. On some builds
+        # MediaPipe's hand graph LOG(FATAL)-aborts the whole process the moment
+        # it runs - uncatchable from Python - so this runs the cached
+        # out-of-process probe instead. --check exists to prevent a confused
+        # debugging session, and advertising a backend that would kill the app
+        # is the worst thing it could report.
+        hand_backends = list(available_hand_backends(deep=True))
+    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
+        logger.debug("available_hand_backends() failed", exc_info=True)
+        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
+    else:
+        _out(f"  backends    : {', '.join(hand_backends)}")
+        if "mediapipe" not in hand_backends:
+            from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+            _out("  note        : fingertip tracking is unavailable, so --track-hands")
+            _out("                will show no dots at all (it never fakes any).")
+            _out("  fix         : drop hand_landmarker.task into")
+            _out(f"                {cache_dir()}")
+            _out(f"                (or point {ENV_HAND_MODEL} at one), and make sure")
+            _out(f'                mediapipe is installed: pip install "{PROG}[mediapipe]"')
     _out("")
 
     if available:
