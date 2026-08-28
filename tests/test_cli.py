@@ -1,0 +1,516 @@
+"""Tests for :mod:`zoomblur.cli` — flag surface and the hardware-free commands.
+
+``--check`` touches only detection code.  ``--benchmark --dry-run`` runs the
+real pipeline against a monkeypatched camera and the null sink, so no device is
+ever opened.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from typing import Any
+
+import pytest
+
+import zoomblur.cli as cli
+from zoomblur.cli import build_parser, main
+from zoomblur.config import SEGMENTATION_BACKENDS, Settings, load_settings
+
+
+# --------------------------------------------------------------------------- #
+# build_parser
+# --------------------------------------------------------------------------- #
+def test_parser_defaults_are_all_inert() -> None:
+    args = build_parser().parse_args([])
+    assert args.list_cameras is False
+    assert args.check is False
+    assert args.benchmark is None
+    assert args.camera is None
+    assert args.width is None
+    assert args.height is None
+    assert args.fps is None
+    assert args.blur is None
+    assert args.no_blur is False
+    assert args.backend is None
+    assert args.preview is None  # tri-state: unset means 'keep config'
+    assert args.dry_run is False
+    assert args.config is None
+    assert args.verbose == 0
+
+
+def test_parser_accepts_every_documented_flag() -> None:
+    args = build_parser().parse_args(
+        [
+            "--camera",
+            "2",
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--fps",
+            "24",
+            "--blur",
+            "80",
+            "--no-blur",
+            "--backend",
+            "onnx",
+            "--no-preview",
+            "--dry-run",
+            "--benchmark",
+            "12",
+            "--config",
+            "/tmp/zoomblur-test.json",
+            "--verbose",
+        ]
+    )
+    assert args.camera == 2
+    assert args.width == 640
+    assert args.height == 480
+    assert args.fps == 24
+    assert args.blur == 80
+    assert args.no_blur is True
+    assert args.backend == "onnx"
+    assert args.preview is False
+    assert args.dry_run is True
+    assert args.benchmark == 12
+    assert args.config == "/tmp/zoomblur-test.json"
+    assert args.verbose == 1
+
+
+@pytest.mark.parametrize("flag", ["--list-cameras", "--check"])
+def test_mode_flags_are_boolean_switches(flag: str) -> None:
+    args = build_parser().parse_args([flag])
+    assert getattr(args, flag.lstrip("-").replace("-", "_")) is True
+
+
+@pytest.mark.parametrize("backend", list(SEGMENTATION_BACKENDS))
+def test_every_backend_choice_is_accepted(backend: str) -> None:
+    assert build_parser().parse_args(["--backend", backend]).backend == backend
+
+
+def test_verbose_is_countable() -> None:
+    assert build_parser().parse_args(["-vv"]).verbose == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--blur", "500"],
+        ["--blur", "-1"],
+        ["--fps", "0"],
+        ["--width", "10"],
+        ["--camera", "-1"],
+        ["--backend", "banana"],
+        ["--benchmark", "0"],
+        ["--benchmark", "not-a-number"],
+    ],
+)
+def test_parser_rejects_out_of_range_values(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(argv)
+
+
+def test_parser_exposes_a_helpful_description() -> None:
+    parser = build_parser()
+    assert parser.prog
+    help_text = parser.format_help()
+    for flag in (
+        "--list-cameras",
+        "--check",
+        "--camera",
+        "--width",
+        "--height",
+        "--fps",
+        "--blur",
+        "--no-blur",
+        "--backend",
+        "--no-preview",
+        "--dry-run",
+        "--benchmark",
+        "--config",
+        "--verbose",
+    ):
+        assert flag in help_text
+
+
+# --------------------------------------------------------------------------- #
+# --check
+# --------------------------------------------------------------------------- #
+def test_check_returns_zero_and_prints_a_status_report(
+    capsys: pytest.CaptureFixture[str], isolated_config: pathlib.Path
+) -> None:
+    assert main(["--check"]) == 0
+    out = capsys.readouterr().out
+    assert "virtual camera" in out
+    assert "segmentation" in out
+    assert "backends" in out
+    # It must say either what works or exactly how to fix what does not.
+    assert "available" in out
+
+
+def test_check_does_not_write_a_config_file(isolated_config: pathlib.Path) -> None:
+    assert main(["--check"]) == 0
+    assert not isolated_config.exists()
+
+
+def test_check_suggests_dry_run_when_no_backend_is_available(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, isolated_config: pathlib.Path
+) -> None:
+    import zoomblur.vcam as vcam
+
+    monkeypatch.setattr(vcam, "_module_installed", lambda _name: False)
+    assert main(["--check"]) == 0
+    assert "--dry-run" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# --list-cameras
+# --------------------------------------------------------------------------- #
+def test_list_cameras_never_explodes_without_hardware(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, isolated_config: pathlib.Path
+) -> None:
+    import zoomblur.capture as capture
+
+    monkeypatch.setattr(capture, "list_cameras", lambda *a, **k: [])
+    code = main(["--list-cameras"])
+    assert isinstance(code, int)
+    assert capsys.readouterr().out.strip()
+
+
+# --------------------------------------------------------------------------- #
+# --benchmark
+# --------------------------------------------------------------------------- #
+def test_benchmark_runs_against_a_fake_camera_and_the_null_sink(
+    capsys: pytest.CaptureFixture[str],
+    fake_camera: list[Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg = tmp_path / "config.json"
+    code = main(
+        [
+            "--benchmark",
+            "3",
+            "--dry-run",
+            "--backend",
+            "none",
+            "--no-preview",
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--config",
+            str(cfg),
+        ]
+    )
+    assert code == 0
+
+    # The pipeline built exactly one camera, at the requested geometry.
+    assert len(fake_camera) == 1
+    camera = fake_camera[0]
+    assert (camera.width, camera.height) == (320, 240)
+    assert camera.reads == 3
+    assert camera.closes >= 1
+
+    out = capsys.readouterr().out
+    assert "3" in out
+    for stage in ("capture", "segment", "blur", "send", "total"):
+        assert stage in out.lower()
+
+
+def test_benchmark_does_not_touch_the_saved_config(
+    fake_camera: list[Any], tmp_path: pathlib.Path
+) -> None:
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"blur_strength": 11}), encoding="utf-8")
+    assert main(["--benchmark", "2", "--dry-run", "--backend", "none", "--config", str(cfg)]) == 0
+    assert load_settings(cfg).blur_strength == 11
+
+
+def test_benchmark_honours_the_no_blur_flag(fake_camera: list[Any], tmp_path: pathlib.Path) -> None:
+    code = main(
+        [
+            "--benchmark",
+            "2",
+            "--dry-run",
+            "--no-blur",
+            "--backend",
+            "none",
+            "--no-preview",
+            "--config",
+            str(tmp_path / "config.json"),
+        ]
+    )
+    assert code == 0
+    assert fake_camera[0].reads == 2
+
+
+# --------------------------------------------------------------------------- #
+# default run
+# --------------------------------------------------------------------------- #
+def test_a_camera_failure_returns_a_non_zero_code_without_a_traceback(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    import zoomblur.capture as capture
+
+    class ExplodingCameraSource:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def open(self) -> None:
+            raise capture.CameraError("no camera at index 0; is it in use?")
+
+        def read(self) -> Any:  # pragma: no cover - never reached
+            raise AssertionError("read() must not be called")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(capture, "CameraSource", ExplodingCameraSource)
+    code = main(["--dry-run", "--no-preview", "--config", str(tmp_path / "config.json")])
+    assert code != 0
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "no camera at index 0" in captured.err
+    assert "--list-cameras" in captured.err
+
+
+def test_a_clean_run_saves_the_effective_settings(
+    fake_camera: list[Any], tmp_path: pathlib.Path
+) -> None:
+    cfg = tmp_path / "config.json"
+
+    # Stop the loop after a couple of frames by making the sink ask to quit.
+    import zoomblur.pipeline as pipeline_module
+
+    original_run = pipeline_module.Pipeline.run
+
+    def short_run(self: Any, max_frames: int | None = None) -> Any:
+        return original_run(self, max_frames=2)
+
+    pipeline_module.Pipeline.run = short_run  # type: ignore[method-assign]
+    try:
+        code = main(
+            [
+                "--dry-run",
+                "--no-preview",
+                "--blur",
+                "23",
+                "--backend",
+                "none",
+                "--config",
+                str(cfg),
+            ]
+        )
+    finally:
+        pipeline_module.Pipeline.run = original_run  # type: ignore[method-assign]
+
+    assert code == 0
+    assert cfg.is_file()
+    saved = load_settings(cfg)
+    assert saved.blur_strength == 23
+    assert saved.show_preview is False
+    assert saved.segmentation_backend == "none"
+
+
+def test_cli_overrides_beat_the_persisted_config(
+    fake_camera: list[Any], tmp_path: pathlib.Path
+) -> None:
+    cfg = tmp_path / "config.json"
+    from zoomblur.config import save_settings
+
+    save_settings(Settings(blur_strength=5, width=640, height=480), cfg)
+
+    code = main(
+        [
+            "--benchmark",
+            "1",
+            "--dry-run",
+            "--backend",
+            "none",
+            "--blur",
+            "90",
+            "--config",
+            str(cfg),
+        ]
+    )
+    assert code == 0
+    # The persisted geometry was used; the flag replaced only the blur.
+    camera = fake_camera[0]
+    assert (camera.width, camera.height) == (640, 480)
+
+
+def test_version_flag_exits_cleanly() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--version"])
+    assert excinfo.value.code == 0
+
+
+# --------------------------------------------------------------------------- #
+# lazy imports and teardown
+# --------------------------------------------------------------------------- #
+def test_check_does_not_import_the_capture_stack() -> None:
+    """``--check`` needs neither a camera nor a virtual-camera sink.
+
+    ``main()`` used to import :mod:`zoomblur.capture` (and therefore ``cv2``)
+    up front just to have the exception classes on hand, which made the one
+    command able to explain a broken install the one command that died on it.
+    """
+    import subprocess
+    import sys
+
+    script = (
+        "import sys, zoomblur.cli as cli;"
+        "code = cli.main(['--check']);"
+        "print('EXIT', code);"
+        "print('CAPTURE', 'zoomblur.capture' in sys.modules)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(pathlib.Path(__file__).resolve().parent.parent),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "EXIT 0" in result.stdout
+    assert "CAPTURE False" in result.stdout
+
+
+def test_check_reports_a_broken_dependency_instead_of_crashing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A stack that cannot even be imported is a finding, not a traceback."""
+    import zoomblur.segmentation as segmentation
+
+    def explode() -> Any:
+        raise ImportError("No module named 'cv2'")
+
+    monkeypatch.setattr(segmentation, "available_backends", explode)
+    assert main(["--check"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err
+    assert "backends    : unknown" in captured.out
+    assert "No module named 'cv2'" in captured.out
+
+
+def test_a_camera_error_is_still_classified_as_exit_code_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Resolving the exception classes lazily must not lose the mapping."""
+    import zoomblur.capture as capture
+
+    class ExplodingCameraSource:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def open(self) -> None:
+            raise capture.CameraError("boom")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(capture, "CameraSource", ExplodingCameraSource)
+    assert main(["--dry-run", "--no-preview", "--config", str(tmp_path / "c.json")]) == 2
+
+
+def test_the_preview_window_is_closed_and_told_where_to_save(
+    fake_camera: list[Any], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window must be destroyed on the way out, and honour ``--config``.
+
+    ``PreviewWindow.close()`` is the only caller of ``cv2.destroyWindow``; and
+    its ``s`` key used to write the default profile no matter what ``--config``
+    said, clobbering the user's real config.
+    """
+    import zoomblur.ui as ui_module
+
+    cfg = tmp_path / "profile-a.json"
+    built: list[Any] = []
+
+    class FakePreviewWindow:
+        def __init__(self, pipeline: Any, *_args: Any, config_path: Any = None) -> None:
+            self.config_path = config_path
+            self.closed = False
+            self.shows = 0
+            built.append(self)
+
+        def show(self, _frame: Any, _timings: Any) -> bool:
+            self.shows += 1
+            return self.shows < 2  # ask to quit on the second frame
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(ui_module, "PreviewWindow", FakePreviewWindow)
+    assert main(["--dry-run", "--backend", "none", "--config", str(cfg)]) == 0
+
+    assert len(built) == 1
+    assert built[0].closed is True
+    assert built[0].config_path == cfg
+
+
+# --------------------------------------------------------------------------- #
+# Flags and paths that had no coverage at all
+# --------------------------------------------------------------------------- #
+
+
+def test_preview_is_reversible_in_both_directions() -> None:
+    """--no-preview persists, so there must be a way back.
+
+    Before --preview existed, a single --no-preview run left the user with no
+    window - and therefore no key and no trackbar - and the only remedy was
+    hand-editing the config file.
+    """
+    parser = build_parser()
+    assert parser.parse_args([]).preview is None
+    assert parser.parse_args(["--no-preview"]).preview is False
+    assert parser.parse_args(["--preview"]).preview is True
+
+
+def test_the_newest_flags_are_in_the_parser() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["--debug-overlay", "--allow-multiple"])
+    assert args.debug_overlay is True
+    assert args.allow_multiple is True
+    defaults = parser.parse_args([])
+    assert defaults.debug_overlay is False
+    assert defaults.allow_multiple is False
+
+
+def test_a_bad_config_path_is_reported_without_a_traceback(capsys) -> None:
+    """Config resolution used to run outside main()'s try block.
+
+    `--config '~nosuchuser/x.json'` raised RuntimeError from expanduser() and
+    escaped as a traceback on every subcommand, including --check.
+    """
+    code = cli.main(["--config", "~nosuchuser/cfg.json", "--check"])
+    captured = capsys.readouterr()
+    assert code != 0
+    assert "Traceback" not in captured.err
+    assert "config path" in captured.err
+
+
+def test_dry_run_is_not_refused_by_the_instance_lock() -> None:
+    """--dry-run publishes nothing, so it cannot contend for the device.
+
+    --check recommends it as the workaround when another instance holds the
+    camera, so refusing it made that advice self-contradictory.
+    """
+    import zoomblur.lock as lock_module
+
+    with lock_module.single_instance():
+        # Held by "another instance"; a dry run must still be allowed through.
+        with cli._instance_guard(False, needed=False):
+            pass
+
+
+def test_a_publishing_benchmark_respects_the_lock() -> None:
+    """Without --dry-run the benchmark opens the real sink, so it must contend."""
+    import zoomblur.lock as lock_module
+
+    with lock_module.single_instance():
+        with pytest.raises(SystemExit):
+            with cli._instance_guard(False, needed=True):
+                pass

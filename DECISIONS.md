@@ -1,0 +1,210 @@
+# Engineering decision log
+
+Owner: gvvamshikrishna@gmail.com | Last updated: August 27, 2026
+
+One entry per real decision made while building ZoomBlur v1. Each records what was
+decided, why it was on the table, what it costs us, and the condition that should
+make us re-open it.
+
+---
+
+## D1. Segmentation is a pluggable backend chain with a Null fallback
+
+**Decision.** `zoomblur/segmentation.py` defines a `Segmenter` protocol and three
+implementations - `MediaPipeSegmenter`, `OnnxSegmenter`, `NullSegmenter` - selected by
+`create_segmenter(name="auto")` in the order `mediapipe -> onnx -> none`. Selection never
+raises: an `ImportError`, a missing model file, or a runtime failure logs a warning and
+falls through to the next backend. `NullSegmenter` produces a deterministic centered-ellipse
+mask and has no dependencies beyond numpy.
+
+**Context.** The PRD named MediaPipe Selfie Segmentation as the recommended model, but a
+hard dependency on it makes the whole product uninstallable whenever the wheel does not
+match the interpreter (this machine is Python 3.13 / arm64), and makes every test that
+touches the pipeline require a model download. Users who want better hair edges also
+asked for RobustVideoMatting-class models, which ship as ONNX rather than MediaPipe graphs.
+
+**Consequence.** The pipeline is always runnable and the whole of `pipeline.py`,
+`effects.py`, `ui.py`, and `cli.py` is testable with no model installed. The cost is a
+third code path to maintain, plus a real risk that a user runs the ellipse mask without
+noticing - mitigated by logging the chosen backend at startup and surfacing it in
+`--check` and in the preview HUD.
+
+**Revisit when.** A single backend becomes universally installable (e.g. MediaPipe wheels
+track new Python releases reliably), or telemetry/bug reports show people shipping the
+Null backend by accident often enough that it should become opt-in instead of automatic.
+
+---
+
+## D2. Run inference on a downscaled 256x144 frame
+
+**Decision.** Segmentation runs at `inference_width x inference_height`, default 256x144.
+`_BaseSegmenter` owns the downscale (one `INTER_AREA` resize into a reused buffer) and
+`MaskPostProcessor.process()` owns the feather, the temporal EMA and the single upscale
+back to full frame resolution. `Segmenter.mask_raw()` hands the small mask straight over
+so the pipeline runs that post-processing exactly once, at inference scale.
+
+**Context.** The 33ms frame budget has to cover capture, inference, blur, composite, and
+send. Selfie-segmentation models are trained on small inputs anyway, and person masks are
+low-frequency signals: the useful detail is at the silhouette, not per-pixel. 256x144
+preserves the 16:9 aspect of the default 1280x720 capture, so the mask is not distorted
+before upscaling.
+
+**Consequence.** Inference cost drops roughly with the pixel count (about 25x fewer pixels
+than 720p) and becomes nearly independent of capture resolution, so 1080p costs about the
+same as 720p. The cost is edge precision: fine detail such as individual hair strands and
+thin glasses frames is lost below the inference grid and cannot be recovered by upscaling.
+Feathering hides the resulting staircase, but does not restore detail.
+
+**Revisit when.** The `--benchmark` profile shows inference is no longer the dominant
+stage, or a "high quality" mode is built out - `Settings.high_quality` and the
+`create_segmenter(high_quality=...)` argument are already the hook for raising this.
+
+---
+
+## D3. Blur the background at 0.5 scale, not full resolution
+
+**Decision.** `effects.blur_background(frame, strength, downscale=0.5)` downsamples,
+blurs, and upsamples rather than running a full-resolution Gaussian.
+
+**Context.** The PRD flagged full-resolution Gaussian blur as the single stage most likely
+to eat the frame budget. A Gaussian is separable, so cost scales with pixels times kernel
+width; halving each dimension quarters the pixel count, and the required kernel shrinks
+too, because the same perceived blur needs a proportionally smaller radius at lower
+resolution. Blur is also the one operation where resampling artifacts are invisible by
+construction - the output is meant to be smooth.
+
+**Consequence.** A large speedup on the heaviest stage for effectively no perceptual loss.
+The cost is that the blur plate is slightly softer than a true full-resolution Gaussian at
+the same nominal radius, which matters only if the plate is ever reused for something
+sharp - notably, the v2 background *replacement* path must not inherit this downscale.
+
+**Revisit when.** A user reports visible banding or shimmer on the background plate, or
+the blur stage stops being a meaningful share of the profile.
+
+---
+
+## D4. Temporally smooth the mask with an EMA
+
+**Decision.** `MaskPostProcessor` keeps the previous mask and blends
+`new = alpha * prev + (1 - alpha) * current`, exposed as `Settings.mask_smoothing`
+(default 0.6, 0 disables). `reset()` clears the history. Feathering (`mask_feather`, an
+odd kernel at inference scale) is applied in the same object. An EMA was chosen over a
+median-of-N or an optical-flow warp because it costs one fused multiply-add per pixel,
+needs exactly one frame of state, and has no warm-up beyond the first frame.
+
+**Context.** Per-frame segmentation flickers on a static subject: pixels near the
+silhouette flip between person and background between frames, which reads as a shimmering
+outline and is one of the most-cited complaints about background blur.
+
+**Consequence.** Flicker on a still subject largely disappears. The cost is motion lag -
+the mask trails fast movement, so a quickly waving hand briefly blurs at its leading edge.
+0.6 is the compromise; it is user-tunable and live-updatable through
+`Pipeline.update_settings`.
+
+**Revisit when.** Users on fast-motion setups complain about smearing, or a motion-aware
+smoother (per-pixel alpha driven by frame difference) proves cheap enough in the profile.
+
+---
+
+## D5. `Pipeline` takes its source, sink, and segmenter by injection
+
+**Decision.** `Pipeline.__init__(settings, *, source=None, sink=None, segmenter=None,
+on_frame=None)` constructs sensible defaults when an argument is omitted, but every
+collaborator can be replaced by the caller.
+
+**Context.** All three collaborators touch hardware or optional native dependencies: a
+camera, a virtual-camera driver, an ML runtime. Without injection, testing the
+orchestration logic - frame loop, timing, live settings updates, error handling on a bad
+frame - would require all three to be present, which is exactly the situation this machine
+is in.
+
+**Consequence.** The pipeline is unit-testable with fake sources and `NullSink`, and
+`--dry-run` and `--benchmark` are implemented by swapping the sink instead of branching
+inside the loop. `ui.PreviewWindow` uses the same seam through the `on_frame` callback.
+The cost is a slightly wider constructor and the discipline of keeping the default
+construction path in sync with what the CLI does.
+
+**Revisit when.** The constructor grows past these four seams, at which point a small
+factory or config object should replace the keyword arguments.
+
+---
+
+## D6. pyvirtualcam instead of three per-platform backends
+
+**Decision.** Virtual camera output goes through `pyvirtualcam`, imported lazily inside
+`VirtualCameraSink.open()`. `backend_status()` and `install_hint()` handle detection and
+per-platform guidance; a missing module or missing backend raises `VirtualCameraError`
+carrying the install hint as its message.
+
+**Context.** The alternative is writing directly against a DirectShow filter on Windows, a
+CoreMediaIO DAL plugin on macOS, and v4l2loopback on Linux - three native integrations,
+each with its own signing and permission story, for a v1 whose value is the blur, not the
+plumbing.
+
+**Consequence.** One API covers all three platforms and v1 shipped. The cost is a hard
+prerequisite: OBS Studio must be installed on macOS and Windows before ZoomBlur works at
+all, which the PRD itself identifies as the biggest onboarding cliff. We pay that down
+with detection and actionable messaging rather than by removing the dependency.
+
+**Revisit when.** OBS's DAL plugin is restricted further by a macOS release (the risk
+already flagged in PRD section 10), or the install cliff shows up as the top reason people
+bounce - either would justify shipping our own signed system extension.
+
+---
+
+## D7. OpenCV preview window instead of a GUI toolkit
+
+**Decision.** `zoomblur/ui.py` builds the UI from `cv2.namedWindow`, one
+`cv2.createTrackbar` for blur strength, and keyboard handling (q/ESC, b, +/-, s, h), with
+an HUD drawn onto the frame. Any `cv2.imshow` failure disables the preview and lets the
+pipeline keep running headless.
+
+**Context.** OpenCV is already a required dependency for capture and image ops, so the
+preview is free. Qt, Tk, or a web UI would add an install-size and packaging burden, and
+on macOS a second event loop competing with the capture loop. PRD section 9 explicitly
+sanctioned this for a first cut, and resolved decision 13.1 confirms it.
+
+**Consequence.** Stories 2-4 (slider, live toggle, live preview) are satisfied with zero
+new dependencies, and the same binary runs headless on a server. The costs: camera
+selection could not be a dropdown and became `--list-cameras` plus `--camera N`; there is
+no file picker, which is part of why background replacement stayed in v2 (see PRD 13.3);
+and trackbar/HUD behavior varies across OpenCV's GUI backends.
+
+**Revisit when.** A native GUI is justified by real user demand, or v2 background
+replacement lands and needs a file picker anyway.
+
+---
+
+## D8. Config lives at `~/.config/zoomblur/config.json`
+
+**Decision.** `config.config_path()` returns `$XDG_CONFIG_HOME/zoomblur/config.json`,
+falling back to `~/.config/zoomblur/config.json`. `load_settings()` never raises - a
+missing or corrupt file yields defaults, unknown keys are ignored, and every value is
+clamped by `Settings.clamped()`. `save_settings()` writes atomically and creates parent
+directories. CLI flags override the persisted file; the effective settings are written
+back on clean exit.
+
+**Context.** Story 6 requires persistence, and a config file the user can read and edit is
+the least surprising mechanism. The XDG path is standard on Linux, honored by plenty of
+macOS CLI tools, and keeps the location a single overridable environment variable - which
+is what makes tests able to point at a temporary directory.
+
+**Consequence.** Settings survive restarts, tests are hermetic, and a corrupt or
+hand-edited file degrades to defaults instead of crashing at startup. The cost is that
+`~/.config` is not the platform-native location on macOS (`~/Library/Application Support`)
+or Windows (`%APPDATA%`), so a packaged build may look non-native to a platform purist.
+
+**Revisit when.** ZoomBlur is packaged as a real app bundle or MSI, where matching platform
+convention starts to matter more than cross-platform consistency; migration would be a
+one-time move of the existing file.
+
+## D9 — A setup script owns the install, not the README
+
+**Decision.** Ship `setup.sh` (macOS/Linux) and `setup.ps1` (Windows) as the documented install path, and demote the hand-run steps to a collapsed fallback section.
+
+**Context.** The install was five steps across three sections: venv, editable install with the right extra, a `curl` for the MediaPipe model (which mediapipe 1.x no longer bundles), an OS-specific virtual-camera backend, and a macOS permission grant. The PRD's success metric is "download to blurred feed in under five minutes"; reading five sections to work out which apply to you does not fit in five minutes, and the model step in particular is easy to miss — skipping it silently degrades the product to a fixed ellipse rather than failing loudly.
+
+**Consequence.** One command covers everything and ends in `zoomblur --check`, so setup finishes by showing its own result. Every step is idempotent, which makes the script a repair tool as well as an installer. Two more files to keep in sync with the install docs, and the PowerShell path is unverified — no Windows machine here.
+
+**Revisit when.** A real installer (signed `.app` / `.msi`) replaces it, or the backend prerequisite disappears (a bundled DAL plug-in or a native macOS virtual-camera API would remove the OBS dependency and most of the script's reason to exist).
+

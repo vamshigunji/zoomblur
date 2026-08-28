@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zoomblur"
+version = "0.1.0"
+description = "A virtual camera that blurs your webcam's background."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "ZoomBlur contributors" }]
+keywords = ["webcam", "virtual camera", "background blur", "segmentation", "opencv"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video :: Capture",
+]
+dependencies = [
+    "opencv-python>=4.10",
+    "numpy>=1.26",
+    "pyvirtualcam>=0.12",
+]
+
+[project.optional-dependencies]
+mediapipe = ["mediapipe>=0.10"]
+onnx = ["onnxruntime>=1.18"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+zoomblur = "zoomblur.cli:main"
+
+[tool.setuptools]
+packages = ["zoomblur"]
+include-package-data = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
