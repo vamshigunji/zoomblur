@@ -8,6 +8,7 @@ Nothing here imports ``mediapipe``.  The adapter tests install a fake into
 from __future__ import annotations
 
 import dataclasses
+import pathlib
 import sys
 import types
 
@@ -466,3 +467,236 @@ def test_mediapipe_close_is_idempotent(tmp_path, monkeypatch) -> None:
     tracker.close()
     tracker.close()
     assert box[0].closed == 1
+
+
+# --------------------------------------------------------------------------- #
+# create_hand_tracker
+# --------------------------------------------------------------------------- #
+def test_factory_falls_back_to_null_without_mediapipe(tmp_path, monkeypatch) -> None:
+    from zoomblur.hands import NullHandTracker, create_hand_tracker
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    tracker = create_hand_tracker("mediapipe")
+    assert isinstance(tracker, NullHandTracker)
+    assert tracker.track(make_frame(96, 64)) == ()
+    tracker.close()
+
+
+def test_factory_never_raises_when_a_backend_blows_up(monkeypatch) -> None:
+    """A backend that raises something other than ImportError must not escape.
+
+    Deviation from the brief: also stub ``find_hand_model`` and
+    ``mediapipe_hands_is_safe`` so the factory actually reaches the
+    ``MediaPipeHandTracker`` call without touching disk or spawning the real
+    (crashing) out-of-process probe.
+    """
+    import zoomblur.hands as hands_module
+    from zoomblur.hands import NullHandTracker, create_hand_tracker
+
+    def _explode(**_kwargs):
+        raise RuntimeError("native library segfaulted politely")
+
+    monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
+    monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", lambda *_a, **_k: True)
+    monkeypatch.setattr(hands_module, "MediaPipeHandTracker", _explode)
+    tracker = create_hand_tracker("auto")
+    assert isinstance(tracker, NullHandTracker)
+    tracker.close()
+
+
+def test_factory_honours_an_explicit_none_backend() -> None:
+    from zoomblur.hands import NullHandTracker, create_hand_tracker
+
+    tracker = create_hand_tracker("none")
+    assert isinstance(tracker, NullHandTracker)
+    tracker.close()
+
+
+def test_factory_falls_back_to_auto_on_an_unknown_backend_name(tmp_path, monkeypatch) -> None:
+    """Deviation from the brief: isolate the model cache dir so the 'auto'
+    chain this triggers cannot reach the real mediapipe probe on a machine
+    that happens to have both mediapipe and a cached model installed."""
+    from zoomblur.hands import create_hand_tracker
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    tracker = create_hand_tracker("banana")
+    assert tracker is not None
+    tracker.close()
+
+
+def test_factory_clamps_max_hands() -> None:
+    from zoomblur.hands import create_hand_tracker
+
+    tracker = create_hand_tracker("none", max_hands=99)
+    assert tracker.max_hands == 4
+    tracker.close()
+
+    tracker = create_hand_tracker("none", max_hands=0)
+    assert tracker.max_hands == 1
+    tracker.close()
+
+
+def test_the_null_fallback_is_not_the_fake_one() -> None:
+    """The regression guard for the design's central choice: a machine with no
+    model must show NO dots, not convincing fake ones."""
+    from zoomblur.hands import create_hand_tracker
+
+    tracker = create_hand_tracker("none")
+    assert tracker.fake is False
+    assert tracker.track(make_frame(96, 64)) == ()
+    tracker.close()
+
+
+# --------------------------------------------------------------------------- #
+# mediapipe_hands_is_safe — the out-of-process crash-safety probe
+#
+# MediaPipe's hand graph is known to LOG(FATAL)-abort this whole process on
+# some builds (a native abort, not a Python exception), so these tests never
+# let a real mediapipe subprocess run: subprocess.run is always monkeypatched.
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def _reset_probe_cache():
+    """Ensure ``_probe_result`` cannot leak between tests in either direction."""
+    import zoomblur.hands as hands_module
+
+    hands_module._probe_result = None
+    yield
+    hands_module._probe_result = None
+
+
+def test_probe_returns_true_on_clean_exit(monkeypatch, _reset_probe_cache) -> None:
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], returncode=0)
+    )
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is True
+
+
+def test_probe_returns_false_on_sigabrt(monkeypatch, _reset_probe_cache) -> None:
+    """Exit -6 is SIGABRT: the exact death-by-native-LOG(FATAL) case this
+    probe exists to catch."""
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], returncode=-6)
+    )
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is False
+
+
+def test_probe_returns_false_on_timeout(monkeypatch, _reset_probe_cache) -> None:
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    def _raise(*_a, **_k):
+        raise subprocess.TimeoutExpired(cmd="python", timeout=30.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise)
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is False
+
+
+def test_probe_returns_false_on_oserror(monkeypatch, _reset_probe_cache) -> None:
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    def _raise(*_a, **_k):
+        raise OSError("no such interpreter")
+
+    monkeypatch.setattr(subprocess, "run", _raise)
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is False
+
+
+def test_probe_returns_false_without_a_spawnable_interpreter(monkeypatch, _reset_probe_cache) -> None:
+    """A frozen/embedded build with no ``sys.executable`` cannot spawn itself;
+    conservative (no dots) is correct, a dead camera is not."""
+    import sys
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    monkeypatch.setattr(sys, "executable", "")
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is False
+
+
+def test_probe_result_is_cached(monkeypatch, _reset_probe_cache) -> None:
+    import subprocess
+
+    from zoomblur.hands import mediapipe_hands_is_safe
+
+    calls = {"n": 0}
+
+    def _run(*_a, **_k):
+        calls["n"] += 1
+        return subprocess.CompletedProcess([], returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is True
+    assert calls["n"] == 1
+
+    def _explode(*_a, **_k):
+        raise AssertionError("subprocess.run must not be called again: result is cached")
+
+    monkeypatch.setattr(subprocess, "run", _explode)
+    assert mediapipe_hands_is_safe("hand_landmarker.task") is True  # cached, no explosion
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    assert mediapipe_hands_is_safe("hand_landmarker.task", force=True) is True
+    assert calls["n"] == 2
+
+
+def test_factory_falls_back_to_null_when_the_probe_says_unsafe(monkeypatch, _reset_probe_cache) -> None:
+    """The regression test for the whole crash class: if the probe finds the
+    hand graph unsafe, the factory must step down to NullHandTracker rather
+    than ever constructing a HandLandmarker in this process."""
+    import zoomblur.hands as hands_module
+    from zoomblur.hands import NullHandTracker, create_hand_tracker
+
+    monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
+    monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", lambda *_a, **_k: False)
+
+    def _explode(**_kwargs):
+        raise AssertionError("MediaPipeHandTracker must not be constructed when the probe says unsafe")
+
+    monkeypatch.setattr(hands_module, "MediaPipeHandTracker", _explode)
+
+    tracker = create_hand_tracker("mediapipe")
+    assert isinstance(tracker, NullHandTracker)
+    tracker.close()
+
+
+def test_available_hand_backends_default_does_not_call_the_probe(monkeypatch) -> None:
+    import zoomblur.hands as hands_module
+    from zoomblur.hands import available_hand_backends
+
+    monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
+
+    def _explode(*_a, **_k):
+        raise AssertionError("the cheap default probe must never call mediapipe_hands_is_safe")
+
+    monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", _explode)
+    assert "mediapipe" in available_hand_backends()
+
+
+def test_available_hand_backends_deep_calls_the_probe(monkeypatch) -> None:
+    import zoomblur.hands as hands_module
+    from zoomblur.hands import available_hand_backends
+
+    monkeypatch.setattr(hands_module, "find_hand_model", lambda: pathlib.Path("/fake/hand_landmarker.task"))
+
+    calls = {"n": 0}
+
+    def _safe(*_a, **_k):
+        calls["n"] += 1
+        return False
+
+    monkeypatch.setattr(hands_module, "mediapipe_hands_is_safe", _safe)
+    backends = available_hand_backends(deep=True)
+    assert calls["n"] == 1
+    assert "mediapipe" not in backends

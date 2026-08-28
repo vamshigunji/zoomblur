@@ -71,6 +71,7 @@ __all__ = [
     "available_hand_backends",
     "create_hand_tracker",
     "find_hand_model",
+    "mediapipe_hands_is_safe",
 ]
 
 #: Backend identifiers accepted by :func:`create_hand_tracker`, in ``auto`` order.
@@ -98,6 +99,29 @@ _INFERENCE_WIDTH: Final[int] = 256
 
 #: Milliseconds attributed to each frame for MediaPipe's VIDEO-mode clock.
 _TIMESTAMP_STEP_MS: Final[int] = 33
+
+#: Seconds to wait for the out-of-process safety probe before giving up.
+_PROBE_TIMEOUT_S: Final[float] = 30.0
+
+#: Cached probe result; ``None`` means "not yet probed".
+_probe_result: bool | None = None
+
+#: The child program: build a landmarker, close it, exit 0.  Anything else
+#: (non-zero exit, or death by signal from a native abort) means "not safe".
+_PROBE_SOURCE: Final[str] = """
+import sys
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+landmarker = vision.HandLandmarker.create_from_options(
+    vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=sys.argv[1]),
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=1,
+    )
+)
+landmarker.close()
+"""
 
 
 def _validate_bgr(frame_bgr: np.ndarray) -> tuple[int, int]:
@@ -151,7 +175,70 @@ def find_hand_model() -> pathlib.Path | None:
     return _find_model(ENV_HAND_MODEL, ".task", ("hand",))
 
 
-def available_hand_backends() -> list[str]:
+def mediapipe_hands_is_safe(model: "os.PathLike[str] | str", *, force: bool = False) -> bool:
+    """Return ``True`` if building a HandLandmarker in *this* process is safe.
+
+    MediaPipe's hand graph aborts the entire process on some builds — observed
+    on macOS with mediapipe 1.0.1, where the palm detector's
+    ``TensorsToDetectionsCalculator`` asks for a Metal service that is not
+    available.  That is a native ``LOG(FATAL)``, not an exception: no
+    ``try``/``except`` can catch it, and it would take the virtual camera down
+    mid-call.  So we find out in a subprocess we can afford to lose.
+
+    The result is cached, because the probe costs a Python interpreter start
+    plus a model load and the answer cannot change while we run.
+    """
+    global _probe_result
+    if _probe_result is not None and not force:
+        return _probe_result
+
+    import subprocess  # noqa: PLC0415 - only needed for the probe
+    import sys  # noqa: PLC0415 - only needed for the probe
+
+    if not sys.executable:
+        logger.warning(
+            "Cannot probe mediapipe's hand tracker: no sys.executable to spawn "
+            "(frozen/embedded build); assuming it is unsafe"
+        )
+        _probe_result = False
+        return _probe_result
+
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", _PROBE_SOURCE, str(model)],
+            capture_output=True,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "mediapipe's hand tracker probe did not finish within %.0fs; "
+            "fingertip tracking will report no hands",
+            _PROBE_TIMEOUT_S,
+        )
+        _probe_result = False
+        return _probe_result
+    except OSError as exc:
+        logger.warning(
+            "Could not run the mediapipe hand tracker probe (%s); "
+            "fingertip tracking will report no hands",
+            exc,
+        )
+        _probe_result = False
+        return _probe_result
+
+    if completed.returncode != 0:
+        logger.warning(
+            "mediapipe's hand tracker crashes this Python build (exit %s); "
+            "fingertip tracking will report no hands",
+            completed.returncode,
+        )
+        _probe_result = False
+    else:
+        _probe_result = True
+    return _probe_result
+
+
+def available_hand_backends(*, deep: bool = False) -> list[str]:
     """Return the hand backends that look usable *right now*, in ``auto`` order.
 
     A cheap probe for ``--check``: asks :mod:`importlib` whether ``mediapipe``
@@ -159,6 +246,11 @@ def available_hand_backends() -> list[str]:
     costs hundreds of milliseconds loading native libraries).  ``mediapipe`` is
     listed only when both halves are present, because advertising a backend that
     then fails to build is worse than not advertising it at all.
+
+    With ``deep=True``, also runs :func:`mediapipe_hands_is_safe` (an
+    out-of-process subprocess probe) before listing ``"mediapipe"``.  That is
+    not cheap, so it stays opt-in: nothing on the hot path pays for a
+    subprocess, but ``--check`` can ask for the fuller answer.
     """
     import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
 
@@ -167,7 +259,8 @@ def available_hand_backends() -> list[str]:
         installed = importlib.util.find_spec("mediapipe") is not None
     except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
         installed = False
-    if installed and find_hand_model() is not None:
+    model = find_hand_model() if installed else None
+    if installed and model is not None and (not deep or mediapipe_hands_is_safe(model)):
         found.append("mediapipe")
     found.append("none")
     return found
@@ -319,7 +412,7 @@ class MediaPipeHandTracker:
     # -- hot path ------------------------------------------------------------ #
     def track(self, frame_bgr: np.ndarray) -> tuple[Fingertips, ...]:
         _validate_bgr(frame_bgr)
-        if self._landmarker is None:  # pragma: no cover - closed tracker
+        if self._landmarker is None:
             return ()
 
         small = self._downscaled(frame_bgr)
@@ -407,3 +500,65 @@ class MediaPipeHandTracker:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"MediaPipeHandTracker(max_hands={self.max_hands}, width={self.inference_width})"
+
+
+def create_hand_tracker(
+    name: str = "auto",
+    *,
+    max_hands: int = 2,
+    confidence: float = 0.5,
+) -> HandTracker:
+    """Build a hand tracker, **never raising**.
+
+    ``"auto"`` walks ``mediapipe -> none``.  An explicit backend is tried first
+    and, if it cannot be built (no mediapipe, no model, a native library that
+    fails to load, or a mediapipe build that :func:`mediapipe_hands_is_safe`
+    has found to abort the process), the chain continues to the next one
+    rather than propagating — the pipeline must keep streaming whatever
+    happens here.
+    """
+    requested = str(name or "auto").strip().lower()
+    if requested not in {"auto", *HAND_BACKENDS}:
+        logger.warning("Unknown hand backend %r; falling back to 'auto'", name)
+        requested = "auto"
+
+    hands = _clamp_hands(max_hands)
+    threshold = _clamp_confidence(confidence)
+
+    if requested == "auto":
+        chain = list(HAND_BACKENDS)
+    else:
+        chain = list(HAND_BACKENDS[HAND_BACKENDS.index(requested) :])
+
+    def _build_mediapipe() -> HandTracker:
+        model = find_hand_model()
+        if model is None:
+            raise ImportError("no hand landmarker model found")
+        if not mediapipe_hands_is_safe(model):
+            raise ImportError(
+                "mediapipe's hand tracker is not safe to build in this process"
+            )
+        return MediaPipeHandTracker(max_hands=hands, confidence=threshold, model_path=model)
+
+    builders = {
+        "mediapipe": _build_mediapipe,
+        "none": lambda: NullHandTracker(max_hands=hands),
+    }
+
+    for backend in chain:
+        try:
+            tracker = builders[backend]()
+        except ImportError as exc:
+            logger.warning("Hand backend %r unavailable (%s); trying the next one", backend, exc)
+            continue
+        except Exception as exc:  # noqa: BLE001 - a backend must never kill the app
+            logger.warning("Hand backend %r failed to initialise (%s); trying the next one", backend, exc)
+            logger.debug("Hand backend %r traceback", backend, exc_info=True)
+            continue
+        logger.info("Hand backend: %s (requested %r)", tracker.name, requested)
+        return tracker
+
+    # Unreachable in practice: NullHandTracker's constructor cannot fail.  Kept
+    # so the function honours its "never raises" contract even if that changes.
+    logger.error("All hand backends failed; reporting no hands")
+    return NullHandTracker(max_hands=hands)
