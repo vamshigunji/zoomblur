@@ -72,7 +72,7 @@ _EXIT_ERROR: Final[int] = 1
 _EXIT_CAMERA: Final[int] = 2
 _EXIT_VCAM: Final[int] = 3
 
-_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "blur", "send", "total")
+_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "track", "blur", "send", "total")
 
 
 # --------------------------------------------------------------------------- #
@@ -139,7 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Flags override the saved configuration; the effective settings are "
             "written back on a clean exit. Preview keys: q/ESC quit, b toggle "
-            "blur, +/- adjust blur, s save, h toggle the HUD."
+            "blur, +/- adjust blur, t toggle fingertip tracking, s save, "
+            "h toggle the HUD."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -200,6 +201,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(SEGMENTATION_BACKENDS),
         default=None,
         help="segmentation backend to use",
+    )
+    effect.add_argument(
+        "--track-hands",
+        dest="track_hands",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "track fingertips and show them in the preview window (default: "
+            "off). The dots are local only - they are never sent to the virtual "
+            "camera, so nobody in the call sees them. Persisted like every "
+            "other setting, so --no-track-hands is how you turn it back off"
+        ),
+    )
+    effect.add_argument(
+        "--max-hands",
+        type=_ranged_int(1, 4),
+        default=None,
+        metavar="1-4",
+        help="how many hands to track at once (default: 2)",
     )
 
     output = parser.add_argument_group("output")
@@ -283,6 +303,10 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["segmentation_backend"] = args.backend
     if args.preview is not None:
         overrides["show_preview"] = args.preview
+    if args.track_hands is not None:
+        overrides["hand_tracking"] = args.track_hands
+    if args.max_hands is not None:
+        overrides["max_hands"] = args.max_hands
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()
@@ -366,6 +390,47 @@ def _segmentation_hint(backends: Sequence[str]) -> list[str]:
     return lines
 
 
+def _hand_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> list[str]:
+    """Explain a hand-backend list that offers nothing but ``none``.
+
+    Mirrors :func:`_segmentation_hint`, but hand tracking has a third cause
+    ``_segmentation_hint`` doesn't: mediapipe importable, model cached, and
+    still unusable because the safety probe found this build's hand graph
+    aborts the process (see :func:`zoomblur.hands.mediapipe_hands_is_safe`).
+    That case must say so plainly rather than repeat the install/model fix
+    the user has already done — telling someone to reinstall what they have
+    is exactly the confused debugging session ``--check`` exists to prevent.
+    """
+    note = [
+        "note        : fingertip tracking is unavailable, so --track-hands",
+        "              will show no dots at all (it never fakes any).",
+    ]
+    if not installed:
+        return note + [
+            "fix         : install mediapipe with:",
+            f'                pip install "{PROG}[mediapipe]"',
+        ]
+    if model is None:
+        from zoomblur.hands import ENV_HAND_MODEL  # noqa: PLC0415
+        from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+        return note + [
+            "fix         : mediapipe is installed but has no model. Drop",
+            f"              hand_landmarker.task into {cache_dir()}",
+            f"              (or point {ENV_HAND_MODEL} at one).",
+        ]
+    if not safe:
+        return note + [
+            "fix         : none available here -- mediapipe is installed and the",
+            "              model is cached, but this mediapipe build's hand",
+            "              tracker crashes this Python process (the safety probe",
+            "              caught it before it could take the camera down).",
+            "              Reinstalling mediapipe or the model will not help; a",
+            "              different mediapipe/platform build might.",
+        ]
+    return []
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -416,6 +481,38 @@ def _cmd_check() -> int:
         _out(f"  backends    : {', '.join(backends) if backends else 'none'}")
         for line in _segmentation_hint(backends):
             _out(f"  {line}")
+    _out("")
+
+    _out("hand tracking")
+    try:
+        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+        from zoomblur.hands import available_hand_backends  # noqa: PLC0415
+
+        # deep=True: the cheap default only checks that mediapipe is importable
+        # and a model file is on disk, which is not enough here. On some builds
+        # MediaPipe's hand graph LOG(FATAL)-aborts the whole process the moment
+        # it runs - uncatchable from Python - so this runs the cached
+        # out-of-process probe instead. --check exists to prevent a confused
+        # debugging session, and advertising a backend that would kill the app
+        # is the worst thing it could report.
+        hand_backends = list(available_hand_backends(deep=True))
+    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
+        logger.debug("available_hand_backends() failed", exc_info=True)
+        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
+    else:
+        _out(f"  backends    : {', '.join(hand_backends)}")
+        if "mediapipe" not in hand_backends:
+            from zoomblur.hands import find_hand_model, mediapipe_hands_is_safe  # noqa: PLC0415
+
+            try:
+                installed = importlib.util.find_spec("mediapipe") is not None
+            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+                installed = False
+            model = find_hand_model() if installed else None
+            safe = mediapipe_hands_is_safe(model) if installed and model is not None else False
+            for line in _hand_hint(installed, model, safe):
+                _out(f"  {line}")
     _out("")
 
     if available:
@@ -543,7 +640,7 @@ def _describe_start(pipeline: "Pipeline", settings: Settings, sink_label: str) -
     state = "on" if settings.blur_enabled else "off"
     _out(f"  blur        : {state} at strength {settings.blur_strength}")
     if settings.show_preview:
-        _out("  preview     : q/ESC quit  b blur  +/- strength  s save  h HUD")
+        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  s save  h HUD")
     else:
         _out("  preview     : disabled (Ctrl-C to stop)")
     _out("")

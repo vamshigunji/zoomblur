@@ -21,6 +21,8 @@ Controls
 ``q`` / ESC  quit (``show`` returns ``False``)
 ``b``        toggle the blur on/off
 ``+`` / ``-``adjust blur strength by 5
+``t``        toggle fingertip tracking (dots only ever appear here, never in
+             the outgoing frame)
 ``s``        save the current settings to the user config file
 ``h``        toggle the HUD overlay
 Trackbar     "Blur" 0-100, wired to ``pipeline.update_settings``
@@ -52,7 +54,7 @@ __all__ = ["PreviewWindow"]
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _HUD_ALPHA = 0.55
 _HUD_PAD = 8
-_LEGEND = "q quit | b blur | +/- strength | s save | h hud"
+_LEGEND = "q quit | b blur | +/- strength | t track | s save | h hud"
 _TRACKBAR_NAME = "Blur"
 
 _WHITE = (255, 255, 255)
@@ -276,6 +278,10 @@ class PreviewWindow:
         elif key in (ord("h"), ord("H")):
             self.show_hud = not self.show_hud
             logger.debug("HUD %s", "on" if self.show_hud else "off")
+        elif key in (ord("t"), ord("T")):
+            enabled = not bool(settings.hand_tracking)
+            self._update(hand_tracking=enabled)
+            logger.info("Fingertip tracking %s", "enabled" if enabled else "disabled")
         return True
 
     def _nudge_blur(self, delta: int) -> None:
@@ -329,9 +335,29 @@ class PreviewWindow:
 
     def _compose(self, frame_bgr: np.ndarray, timings: "StageTimings | None") -> np.ndarray:
         canvas = self._canvas(frame_bgr)
+        settings = self._settings()
+        if settings.hand_tracking:
+            self._draw_fingertips(canvas, settings)
         if self.show_hud:
             self._draw_hud(canvas, timings)
         return canvas
+
+    def _draw_fingertips(self, canvas: np.ndarray, settings: Settings) -> None:
+        """Draw the tracker's latest points; never let a drawing bug kill the loop.
+
+        ``_canvas`` has already mirrored the image when ``mirror_preview`` is on,
+        so the flag is passed through and the overlay draws x at ``1 - x``.
+        """
+        from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
+
+        try:
+            overlay.draw_fingertips(
+                canvas,
+                getattr(self.pipeline, "fingertips", ()),
+                mirrored=bool(settings.mirror_preview),
+            )
+        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
+            logger.debug("Fingertip overlay failed", exc_info=True)
 
     def _draw_hud(self, canvas: np.ndarray, timings: "StageTimings | None") -> None:
         height, width = canvas.shape[:2]
@@ -348,6 +374,9 @@ class PreviewWindow:
             f"blur {'ON ' if blur_on else 'OFF'} {strength:3d}/100  |  "
             f"{settings.segmentation_backend}  |  {width}x{height}"
         )
+        if settings.hand_tracking:
+            hands = len(getattr(self.pipeline, "fingertips", ()) or ())
+            line2 += f"  |  hands {hands}"
 
         # --- top strip ---------------------------------------------------
         strip_h = min(height, _HUD_PAD * 2 + line_h * 2)
@@ -385,6 +414,7 @@ class PreviewWindow:
             f"fps {fps:4.1f} | "
             f"cap {float(timings.capture):.1f} "
             f"seg {float(timings.segment):.1f} "
+            f"trk {float(getattr(timings, 'track', 0.0)):.1f} "
             f"blur {float(timings.blur):.1f} "
             f"send {float(timings.send):.1f} ms"
         )

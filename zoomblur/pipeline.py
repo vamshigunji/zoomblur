@@ -1,11 +1,15 @@
-"""Frame pipeline: capture -> segment -> blur/composite -> virtual camera.
+"""Frame pipeline: capture -> segment -> track -> blur/composite -> virtual camera.
 
 This module owns the hot loop and nothing else.  Every collaborator (camera
-source, virtual-camera sink, segmenter) is injectable through
+source, virtual-camera sink, segmenter, hand tracker) is injectable through
 :class:`Pipeline`'s constructor; when a collaborator is *not* injected it is
 built lazily from :class:`zoomblur.config.Settings` the first time the
 pipeline starts.  That is what makes the loop testable without hardware:
 tests pass fakes, production passes nothing.
+
+The track stage is a side branch, not a link in the chain: its output goes
+only to the preview window, never into the frame the virtual camera sends
+on - see :mod:`zoomblur.hands` for why.
 
 Design contract
 ---------------
@@ -22,6 +26,7 @@ Design contract
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -52,8 +57,11 @@ _MAX_CONSECUTIVE_FAILURES: int = 60
 
 #: Seconds between two "frame failed" warnings for the same cause.
 _FAILURE_LOG_INTERVAL: float = 2.0
+#: Consecutive camera recoveries before giving up. A camera that reopens but
+#: never delivers is unplugged, not blipping.
+_MAX_RECOVERIES: int = 3
 
-_STAGES: tuple[str, ...] = ("capture", "segment", "blur", "send", "total")
+_STAGES: tuple[str, ...] = ("capture", "segment", "track", "blur", "send", "total")
 
 
 class PipelineError(RuntimeError):
@@ -81,6 +89,7 @@ class StageTimings:
 
     capture: float = 0.0
     segment: float = 0.0
+    track: float = 0.0
     blur: float = 0.0
     send: float = 0.0
     total: float = 0.0
@@ -195,7 +204,7 @@ class Stats:
         if not self._samples:
             return "no frames yet"
         parts = [f"{self.fps:5.1f} fps"]
-        for name in ("capture", "segment", "blur", "send"):
+        for name in _STAGES[:-1]:  # everything but "total", which gets its own field below
             parts.append(f"{name[:3]} {self.stage(name)['mean']:4.1f}")
         total = self.stage("total")
         parts.append(f"total {total['mean']:4.1f}ms (p95 {total['p95']:4.1f})")
@@ -203,21 +212,22 @@ class Stats:
 
 
 class Pipeline:
-    """Owns the capture -> segment -> blur -> send loop.
+    """Owns the capture -> segment -> track -> blur -> send loop.
 
     Parameters
     ----------
     settings:
         Effective settings; a clamped copy is stored, the caller's object is
         never mutated.
-    source, sink, segmenter:
+    source, sink, segmenter, hand_tracker:
         Optional collaborators.  The rule is "we close what we opened":
         anything the pipeline builds itself is closed by :meth:`close`; an
-        injected ``segmenter`` is never opened and never closed; an injected
-        ``source``/``sink`` is opened by :meth:`start` only if it does not
-        already report ``is_open``, and is closed again only in that case.
-        Hand in an already-open collaborator (or one without ``open()``) and
-        its lifetime stays entirely yours, so tests can reuse their fakes.
+        injected ``segmenter``/``hand_tracker`` is never opened and never
+        closed; an injected ``source``/``sink`` is opened by :meth:`start`
+        only if it does not already report ``is_open``, and is closed again
+        only in that case.  Hand in an already-open collaborator (or one
+        without ``open()``) and its lifetime stays entirely yours, so tests
+        can reuse their fakes.
     on_frame:
         Called with ``(output_frame_bgr, timings)`` after every successfully
         processed frame.  Returning ``False`` asks the loop to stop (that is
@@ -232,6 +242,7 @@ class Pipeline:
         source: Any | None = None,
         sink: Any | None = None,
         segmenter: Any | None = None,
+        hand_tracker: Any | None = None,
         on_frame: Callable[[np.ndarray, StageTimings], Any] | None = None,
         debug_overlay: bool = False,
     ) -> None:
@@ -242,12 +253,14 @@ class Pipeline:
         self._source = source
         self._sink = sink
         self._segmenter = segmenter
+        self._hand_tracker = hand_tracker
         # Injected collaborators belong to the caller; we only close our own —
         # plus any injected source/sink that arrived closed and that start()
         # therefore had to open (see _release).
         self._owns_source = source is None
         self._owns_sink = sink is None
         self._owns_segmenter = segmenter is None
+        self._owns_hand_tracker = hand_tracker is None
         self._opened_source = False
         self._opened_sink = False
 
@@ -255,6 +268,14 @@ class Pipeline:
         # Segmenters swapped out mid-run; closed on the loop thread, never on
         # the thread that called update_settings.  See _drain_retired().
         self._retired: list[Any] = []
+        #: Fingertips from the most recent tracked frame.  Read by the preview;
+        #: an immutable tuple replaced by a single assignment, so a reader always
+        #: sees one complete frame's worth of points.
+        self._fingertips: tuple[Any, ...] = ()
+        #: Throttle for tracker-failure logging.  Deliberately separate from
+        #: _last_failure_log: tracker faults must not touch the frame-failure
+        #: counter (see _track_quietly).
+        self._last_track_log = 0.0
         #: The collaborators the caller injected, restored by _release() so a
         #: retry after a failure reuses them instead of silently constructing
         #: real hardware.
@@ -266,6 +287,13 @@ class Pipeline:
         self._last_conform_size: tuple[int, int] | None = None
         #: Geometry the sink was actually opened at; frames must match it.
         self._output_geometry: tuple[int, int] | None = None
+        #: Last frame sent, replayed while the camera is being reopened.
+        self._last_good_frame: np.ndarray | None = None
+        #: Consecutive recovery attempts; reset by any healthy frame.
+        self._recoveries = 0
+        #: Initial backoff between reopen attempts, doubling to 2s. Zero it in
+        #: tests so a dead-camera case does not sleep through the retry ladder.
+        self.reconnect_delay = 0.25
         self._stats = Stats()
         self._stop_event = threading.Event()
         self._started = False
@@ -320,6 +348,20 @@ class Pipeline:
         """The segmenter, once :meth:`start` has resolved it."""
         return self._segmenter
 
+    @property
+    def hand_tracker(self) -> Any | None:
+        """The hand tracker, once :meth:`start` has resolved it (or ``None``)."""
+        return self._hand_tracker
+
+    @property
+    def fingertips(self) -> tuple[Any, ...]:
+        """Fingertips from the most recent tracked frame; ``()`` when idle.
+
+        Safe to read from any thread: the value is an immutable tuple swapped in
+        by a single assignment.
+        """
+        return self._fingertips
+
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
         """Build and open every missing collaborator.  Idempotent."""
@@ -333,6 +375,7 @@ class Pipeline:
         try:
             self._ensure_post_processor(settings)
             self._ensure_segmenter(settings)
+            self._ensure_hand_tracker(settings)
             self._ensure_source(settings)
             self._ensure_sink(settings)
         except BaseException as exc:
@@ -429,6 +472,32 @@ class Pipeline:
         if rebuild and self._owns_segmenter:
             self._rebuild_segmenter(new)
 
+        # max_hands and hand_confidence are baked into the tracker at
+        # construction time, so honouring them means rebuilding it.  Turning
+        # tracking on for the first time builds one lazily here rather than at
+        # start(), so a session that never enables it never pays for the model.
+        # Gated on new.hand_tracking: a disabled feature must never build a
+        # tracker, whatever else changed in the same call.
+        retrack = new.hand_tracking and (
+            old.max_hands != new.max_hands
+            or old.hand_confidence != new.hand_confidence
+            or not old.hand_tracking
+        )
+        if retrack and self._owns_hand_tracker and self._started:
+            self._rebuild_hand_tracker(new)
+        elif old.hand_tracking and not new.hand_tracking and self._owns_hand_tracker:
+            # Toggling off retires the tracker (existing _retired hand-off,
+            # never closed inline: the loop thread may be inside track()
+            # right now) rather than closing it -- see _rebuild_hand_tracker.
+            with self._lock:
+                old_tracker = self._hand_tracker
+                self._hand_tracker = None
+                if old_tracker is not None:
+                    self._retired.append(old_tracker)
+            if old_tracker is not None and not self._running:
+                # Nobody is going to reach _drain_retired(); do it ourselves.
+                self._drain_retired()
+
         return new
 
     # -- the loop -------------------------------------------------------
@@ -454,6 +523,15 @@ class Pipeline:
                 except self._camera_error as exc:
                     self._record_error(exc)
                     logger.debug("Camera failure: %s", exc, exc_info=True)
+                    # Source-scoped recovery: the SINK must survive, or the
+                    # virtual camera disappears from Zoom's menu mid-meeting and
+                    # the user has to re-pick it. Losing the camera for a moment
+                    # (another app grabbed it, USB blip) is normal, not fatal.
+                    self._recoveries += 1
+                    if self._recoveries <= _MAX_RECOVERIES and self._reopen_source():
+                        self.last_error = None
+                        self.error_message = None
+                        continue
                     self._release()
                     raise
                 except self._vcam_error as exc:
@@ -572,6 +650,7 @@ class Pipeline:
             settings = self._settings
             post = self._post
             segmenter = self._segmenter
+            tracker = self._hand_tracker
         source = self._source
         sink = self._sink
         if source is None or sink is None:  # pragma: no cover - start() guarantees these
@@ -590,6 +669,19 @@ class Pipeline:
             height, width = frame.shape[:2]
             mask = post.process(raw, (width, height)) if post is not None else raw
             t_segment = time.perf_counter()
+
+        # Tracking reads the sharp captured frame and never writes to it, which
+        # is what keeps the outgoing feed clean by construction.  It is
+        # independent of blur_enabled: you can track with the blur off.  The
+        # tracker gets a copy, not `frame` itself: real trackers are read-only,
+        # but with blur off `output = frame` below hands the same array to the
+        # sink, so a tracker that ever wrote to its input would leak straight
+        # through -- the copy makes that structurally impossible, not just
+        # something the real backends happen to honour.
+        t_track = t_segment
+        if settings.hand_tracking and tracker is not None:
+            self._fingertips = self._track_quietly(tracker, frame.copy())
+            t_track = time.perf_counter()
 
         if mask is not None:
             output = self._effects().process_frame(
@@ -611,6 +703,8 @@ class Pipeline:
         t_blur = time.perf_counter()
 
         sink.send(outgoing)
+        self._last_good_frame = outgoing
+        self._recoveries = 0
         t_send = time.perf_counter()
 
         self._drain_retired()
@@ -618,7 +712,8 @@ class Pipeline:
         timings = StageTimings(
             capture=(t_capture - t_start) * 1000.0,
             segment=(t_segment - t_capture) * 1000.0,
-            blur=(t_blur - t_segment) * 1000.0,
+            track=(t_track - t_segment) * 1000.0,
+            blur=(t_blur - t_track) * 1000.0,
             send=(t_send - t_blur) * 1000.0,
             total=(t_send - t_start) * 1000.0,
         )
@@ -658,7 +753,7 @@ class Pipeline:
         with self._lock:
             retired, self._retired = self._retired, []
         for obj in retired:
-            self._close_quietly(obj, "segmenter")
+            self._close_quietly(obj, "retired collaborator")
 
     def _invoke_callback(self, frame: np.ndarray, timings: StageTimings) -> Any:
         """Run ``on_frame``; a raised exception must never kill the loop."""
@@ -669,6 +764,26 @@ class Pipeline:
         except Exception:  # noqa: BLE001 - a UI bug should not stop the camera
             logger.exception("on_frame callback raised; continuing")
             return None
+
+    def _track_quietly(self, tracker: Any, frame: np.ndarray) -> tuple[Any, ...]:
+        """Run the tracker; a failure degrades to 'no new points', never a stop.
+
+        This deliberately does **not** go through :meth:`_log_frame_failure`.
+        That path drives the ``_MAX_CONSECUTIVE_FAILURES`` counter, so a tracker
+        that failed on every frame would abort the pipeline after 60 frames —
+        the exact opposite of the rule that a hand-tracking fault must never
+        stop the camera.  Losing the dots is acceptable; dropping the meeting is
+        not.
+        """
+        try:
+            result = tracker.track(frame)
+        except Exception:  # noqa: BLE001 - a tracker bug must not stop the camera
+            now = time.monotonic()
+            if now - self._last_track_log >= _FAILURE_LOG_INTERVAL:
+                self._last_track_log = now
+                logger.exception("Hand tracking failed; keeping the previous fingertips")
+            return self._fingertips
+        return tuple(result) if result else ()
 
     def _sleep_until_next_frame(self) -> None:
         """Let the sink pace us; a sink without pacing simply does nothing."""
@@ -773,6 +888,40 @@ class Pipeline:
             if self._post is not None:
                 self._rebuild_post_processor(settings)
         logger.info("Segmenter: %s", getattr(new, "name", type(new).__name__))
+
+    def _ensure_hand_tracker(self, settings: Settings) -> None:
+        """Build a tracker only when tracking is actually on.
+
+        Loading the landmarker costs real time and memory, so a session that
+        never enables tracking never pays for it.
+        """
+        if self._hand_tracker is not None or not settings.hand_tracking:
+            return
+        self._rebuild_hand_tracker(settings)
+
+    def _rebuild_hand_tracker(self, settings: Settings) -> None:
+        """Build a hand tracker for the current settings; never raises."""
+        from zoomblur.hands import create_hand_tracker  # noqa: PLC0415
+
+        new = create_hand_tracker(
+            "auto",
+            max_hands=settings.max_hands,
+            confidence=settings.hand_confidence,
+        )
+        with self._lock:
+            old = self._hand_tracker if self._owns_hand_tracker else None
+            self._hand_tracker = new
+            self._owns_hand_tracker = True
+            if old is not None and old is not new:
+                self._retired.append(old)
+        if old is not None and old is not new and not self._running:
+            # Nobody is going to reach _drain_retired(); do it ourselves.
+            self._drain_retired()
+        logger.debug(
+            "Hand tracker rebuilt (max_hands=%d, confidence=%.2f)",
+            settings.max_hands,
+            settings.hand_confidence,
+        )
 
     def _ensure_source(self, settings: Settings) -> None:
         if self._source is not None:
@@ -896,6 +1045,12 @@ class Pipeline:
         if self._segmenter is not None and self._owns_segmenter:
             self._close_quietly(self._segmenter, "segmenter")
             self._segmenter = None
+        if self._hand_tracker is not None and self._owns_hand_tracker:
+            self._close_quietly(self._hand_tracker, "hand tracker")
+            self._hand_tracker = None
+        # Deliberately not reset: fingertips are a "last known" reading, like
+        # frames_processed, that a UI may still want after the camera stops -
+        # see test_fingertips_are_published_on_the_pipeline.
         post = self._post
         if post is not None:
             reset = getattr(post, "reset", None)
@@ -905,6 +1060,52 @@ class Pipeline:
                 except Exception:  # noqa: BLE001
                     logger.debug("Mask post-processor reset failed", exc_info=True)
         self._started = False
+
+    def _reopen_source(self, attempts: int = 4) -> bool:
+        """Reopen just the camera, with backoff. True if it came back.
+
+        CameraSource.open() already closes first, so it is safe to call again.
+        While retrying we keep sending the last good frame so the conferencing
+        app sees a held picture rather than a frozen-then-dead stream.
+        """
+        source = self._source
+        if source is None or self._stop_event.is_set():
+            return False
+        delay = self.reconnect_delay
+        for attempt in range(1, attempts + 1):
+            if self._stop_event.is_set():
+                return False
+            self._hold_last_frame()
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+            try:
+                source.open()
+            except Exception as exc:  # noqa: BLE001 - any failure means retry
+                logger.debug("Reopen attempt %d failed: %s", attempt, exc)
+                continue
+            logger.info("Camera recovered after %d attempt(s)", attempt)
+            self._post_reset()
+            return True
+        logger.debug("Camera did not come back after %d attempts", attempts)
+        return False
+
+    def _hold_last_frame(self) -> None:
+        """Re-send the last good frame so the virtual camera keeps ticking."""
+        sink, frame = self._sink, self._last_good_frame
+        if sink is None or frame is None:
+            return
+        try:
+            sink.send(frame)
+        except Exception:  # noqa: BLE001 - never let holding kill recovery
+            logger.debug("Could not hold the last frame", exc_info=True)
+
+    def _post_reset(self) -> None:
+        """Drop temporal mask state so a recovered camera does not ghost."""
+        post = self._post
+        reset = getattr(post, "reset", None) if post is not None else None
+        if reset is not None:
+            with contextlib.suppress(Exception):
+                reset()
 
     def _record_error(self, exc: BaseException) -> None:
         self.last_error = exc

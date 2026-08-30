@@ -19,6 +19,8 @@ cd "$REPO_DIR"
 
 MODEL_URL="https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"
 MODEL_MIN_BYTES=100000
+HAND_MODEL_URL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+HAND_MODEL_MIN_BYTES=1000000
 ASSUME_YES=0
 DO_MODEL=1
 DO_BACKEND=1
@@ -151,7 +153,43 @@ else
   fi
 fi
 
-# ------------------------------------------------------------ 5. backend ----
+# --------------------------------------------------------- 5. hand model ----
+
+step "Hand tracking model"
+
+HAND_MODEL_PATH="$CACHE_DIR/hand_landmarker.task"
+
+if [ "$DO_MODEL" = "0" ]; then
+  skip "skipped (--no-model)"
+elif [ "$HAVE_MEDIAPIPE" = "0" ]; then
+  skip "skipped (mediapipe is not installed)"
+elif [ -f "$HAND_MODEL_PATH" ] && [ "$(wc -c <"$HAND_MODEL_PATH" | tr -d ' ')" -ge "$HAND_MODEL_MIN_BYTES" ]; then
+  skip "already present at $HAND_MODEL_PATH"
+else
+  # Same story as the selfie segmenter above: mediapipe 1.x ships no model of
+  # its own, so this is what turns --track-hands from "no dots, ever" into
+  # something that actually finds fingertips.
+  mkdir -p "$CACHE_DIR"
+  TMP="$HAND_MODEL_PATH.partial"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 -o "$TMP" "$HAND_MODEL_URL" || rm -f "$TMP"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$TMP" "$HAND_MODEL_URL" || rm -f "$TMP"
+  else
+    warn "neither curl nor wget found; skipping the hand model download"
+  fi
+  if [ -f "$TMP" ] && [ "$(wc -c <"$TMP" | tr -d ' ')" -ge "$HAND_MODEL_MIN_BYTES" ]; then
+    mv "$TMP" "$HAND_MODEL_PATH"
+    ok "downloaded to $HAND_MODEL_PATH"
+  else
+    rm -f "$TMP"
+    warn "download failed - --track-hands will show no dots at all."
+    warn "fetch it later with:  curl -L -o $HAND_MODEL_PATH \\"
+    warn "                        $HAND_MODEL_URL"
+  fi
+fi
+
+# ------------------------------------------------------------ 6. backend ----
 
 step "Virtual camera backend"
 
@@ -201,7 +239,7 @@ else
   warn "Unrecognised OS '$OS' - see the README for backend instructions."
 fi
 
-# ----------------------------------------------------------- 6. preflight ----
+# ----------------------------------------------------------- 7. preflight ----
 
 step "Preflight"
 set +e

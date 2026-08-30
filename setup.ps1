@@ -22,6 +22,8 @@ Set-Location -Path $PSScriptRoot
 
 $ModelUrl = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite'
 $ModelMinBytes = 100000
+$HandModelUrl = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task'
+$HandModelMinBytes = 1000000
 
 function Write-Step($m) { Write-Host "`n==> $m" -ForegroundColor White }
 function Write-Ok($m)   { Write-Host "    + $m" -ForegroundColor Green }
@@ -122,6 +124,32 @@ if ($NoModel) {
     } catch {
         Write-Warn 'download failed - ZoomBlur will run on the placeholder mask.'
         Write-Warn "fetch it later from $ModelUrl"
+    }
+}
+
+# ------------------------------------------------------------ hand model ----
+
+Write-Step 'Hand tracking model'
+
+$HandModelPath = Join-Path $CacheDir 'hand_landmarker.task'
+
+if ($NoModel) {
+    Write-Skip 'skipped (-NoModel)'
+} elseif (-not $haveMediapipe) {
+    Write-Skip 'skipped (mediapipe is not installed)'
+} elseif ((Test-Path $HandModelPath) -and (Get-Item $HandModelPath).Length -ge $HandModelMinBytes) {
+    Write-Skip "already present at $HandModelPath"
+} else {
+    # Same story as the selfie segmenter above: mediapipe 1.x ships no model of
+    # its own, so this is what turns --track-hands from "no dots, ever" into
+    # something that actually finds fingertips.
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    try {
+        Invoke-WebRequest -Uri $HandModelUrl -OutFile $HandModelPath -UseBasicParsing
+        Write-Ok "downloaded to $HandModelPath"
+    } catch {
+        Write-Warn 'download failed - --track-hands will show no dots at all.'
+        Write-Warn "fetch it later from $HandModelUrl"
     }
 }
 

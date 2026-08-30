@@ -245,6 +245,42 @@ def test_benchmark_honours_the_no_blur_flag(fake_camera: list[Any], tmp_path: pa
     assert fake_camera[0].reads == 2
 
 
+def test_benchmark_profile_includes_the_track_stage(
+    capsys: pytest.CaptureFixture[str],
+    fake_camera: list[Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression guard for cli.py's own copy of ``_STAGES``.
+
+    cli.py keeps a private copy of pipeline.py's ``_STAGES`` tuple (it drives
+    both the printed --benchmark profile table and the per-sample dict), so
+    it can silently drift out of sync with the pipeline's - which is exactly
+    what happened when the track stage was added everywhere except here.
+    Checking the tuples match catches any future 3-way divergence directly;
+    checking the printed output catches a bug in how cli.py *uses* the tuple.
+    """
+    from zoomblur.pipeline import _STAGES as pipeline_stages
+
+    assert cli._STAGES == pipeline_stages
+
+    cfg = tmp_path / "config.json"
+    code = main(
+        [
+            "--benchmark",
+            "3",
+            "--dry-run",
+            "--backend",
+            "none",
+            "--no-preview",
+            "--config",
+            str(cfg),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "track" in out.lower()
+
+
 # --------------------------------------------------------------------------- #
 # default run
 # --------------------------------------------------------------------------- #
@@ -514,3 +550,160 @@ def test_a_publishing_benchmark_respects_the_lock() -> None:
         with pytest.raises(SystemExit):
             with cli._instance_guard(False, needed=True):
                 pass
+
+
+# --------------------------------------------------------------------------- #
+# hand tracking flags
+# --------------------------------------------------------------------------- #
+def test_track_hands_flag_turns_tracking_on() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args(["--track-hands"])
+    settings = _apply_overrides(Settings().clamped(), args)
+    assert settings.hand_tracking is True
+
+
+def test_no_track_hands_flag_turns_tracking_off() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args(["--no-track-hands"])
+    saved = Settings(hand_tracking=True).clamped()
+    assert _apply_overrides(saved, args).hand_tracking is False
+
+
+def test_tracking_is_untouched_when_neither_flag_is_given() -> None:
+    """Like --preview, the flag is persisted, so absence must mean 'keep'."""
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args([])
+    saved = Settings(hand_tracking=True).clamped()
+    assert _apply_overrides(saved, args).hand_tracking is True
+
+
+def test_max_hands_flag_is_range_checked() -> None:
+    import pytest
+
+    from zoomblur.cli import build_parser
+
+    assert build_parser().parse_args(["--max-hands", "3"]).max_hands == 3
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--max-hands", "9"])
+
+
+def test_check_reports_hand_tracking(capsys, tmp_path, monkeypatch) -> None:
+    from zoomblur.cli import _cmd_check
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    _cmd_check()
+    out = capsys.readouterr().out
+    assert "hand tracking" in out
+
+
+def test_check_probes_hand_backends_deeply(monkeypatch, tmp_path) -> None:
+    """I2: --check must ask for the deep (out-of-process) probe.
+
+    The ledger records this as a MUST: the cheap form (deep=False) can return
+    ['mediapipe', 'none'] on a machine whose mediapipe build aborts, while the
+    deep form correctly returns ['none'] -- the cheap one would have --check
+    confidently advertise a backend that kills the process.  "hand tracking"
+    appearing in the output is unconditional text and cannot prove this;
+    assert the call itself instead.
+    """
+    import importlib.util
+
+    import zoomblur.hands as hands_module
+    from zoomblur.cli import _cmd_check
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_HAND_MODEL", raising=False)
+    # Keep this hermetic and fast regardless of whether mediapipe is actually
+    # installed on the machine running the suite.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    calls: list[bool] = []
+
+    def fake_available_hand_backends(*, deep: bool = False) -> list[str]:
+        calls.append(deep)
+        return ["none"]
+
+    monkeypatch.setattr(hands_module, "available_hand_backends", fake_available_hand_backends)
+    _cmd_check()
+    assert calls == [True]
+
+
+def test_hand_hint_when_mediapipe_is_absent() -> None:
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(False, None, False))
+    assert "pip install" in lines
+    assert "reinstall" not in lines.lower()
+
+
+def test_hand_hint_when_the_model_is_missing() -> None:
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(True, None, False))
+    assert "hand_landmarker.task" in lines
+    assert "install mediapipe" not in lines  # they already have it
+
+
+def test_hand_hint_when_the_probe_says_the_build_is_broken() -> None:
+    """I1: distinguishes 'this build crashes' from 'not installed'.
+
+    Reproduces the exact case the reviewer found live: mediapipe installed,
+    model cached, and the safety probe says the build aborts.  The hint must
+    say the build is broken plainly, not repeat the install/model fix the
+    user has already done.
+    """
+    from zoomblur.cli import _hand_hint
+
+    lines = "\n".join(_hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), False))
+    assert "crashes" in lines
+    assert "pip install" not in lines
+    assert "Drop hand_landmarker.task" not in lines
+
+
+def test_hand_hint_when_everything_works() -> None:
+    from zoomblur.cli import _hand_hint
+
+    assert _hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), True) == []
+
+
+def test_preview_key_legend_stays_in_sync(capsys) -> None:
+    """Third stale-copy instance on this branch (_STAGES was the second, M7).
+
+    ui._LEGEND is the source of truth for the preview keys. cli.py restates
+    it twice more -- the startup banner and --help's epilog -- because
+    build_parser() must stay cv2-free for --help to stay instant, so neither
+    copy can just import ui._LEGEND. Guard both by key instead of by string,
+    so the next key added to _LEGEND fails this instead of shipping silently.
+    """
+    import re
+    import types
+
+    from zoomblur.cli import _describe_start
+    from zoomblur.ui import _LEGEND
+
+    keys = [token.split()[0] for token in _LEGEND.split(" | ")]
+
+    def _has_key(text: str, key: str) -> bool:
+        # Word-boundary match for alnum keys: single-letter keys like "t" or
+        # "s" are substrings of ordinary words ("strength", "save"), so a
+        # plain `key in text` check would pass even with the key missing.
+        # "+/-" has no word boundary of its own, so fall back to substring.
+        if not key.isalnum():
+            return key in text
+        return re.search(rf"\b{re.escape(key)}\b", text) is not None
+
+    epilog = build_parser().epilog
+    for key in keys:
+        assert _has_key(epilog, key), f"{key!r} missing from --help's epilog"
+
+    _describe_start(types.SimpleNamespace(), Settings(show_preview=True).clamped(), "fake")
+    banner = capsys.readouterr().out
+    for key in keys:
+        assert _has_key(banner, key), f"{key!r} missing from the startup banner"

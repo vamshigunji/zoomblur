@@ -208,3 +208,42 @@ one-time move of the existing file.
 
 **Revisit when.** A real installer (signed `.app` / `.msi`) replaces it, or the backend prerequisite disappears (a bundled DAL plug-in or a native macOS virtual-camera API would remove the OBS dependency and most of the script's reason to exist).
 
+---
+
+## D10 — Fingertip tracking is preview-only, reports nothing rather than faking it, and is probed out-of-process
+
+**Decision.** Four decisions made together while adding `--track-hands`:
+
+1. Fingertip dots are drawn only on the preview window's own copy of the frame, in `ui.PreviewWindow`, never on the frame `pipeline.Pipeline` hands to `vcam.VirtualCameraSink`. Nothing the tracker produces is on a code path that reaches the virtual camera at all, so "dots never leak into the call" is structural, not a rule someone has to remember to follow.
+2. Unlike `NullSegmenter`, which draws a deterministic placeholder ellipse when segmentation is unavailable, `NullHandTracker` reports no hands at all. A fake ellipse is visibly a placeholder; fake fingertips sitting still (or drifting with some heuristic) would look like real, if bad, tracking, and the user would have no way to tell "unavailable" from "working badly" apart.
+3. A hand-tracker fault during a frame is logged and swallowed at the point `pipeline.Pipeline` calls `track()`, and does not touch the same frame-failure counter that governs when the pipeline gives up and exits. Fingertip dots are a cosmetic overlay; nothing about a bad frame from the tracker should be able to turn into a dropped meeting.
+4. `zoomblur/hands.py` never constructs a `MediaPipeHandTracker` before first asking `mediapipe_hands_is_safe()`, which spawns a short-lived subprocess to actually try it. On this machine (macOS, mediapipe 1.0.1) the hand graph's palm detector aborts the whole process with an uncatchable native `LOG(FATAL)` when its `TensorsToDetectionsCalculator` asks for a Metal service that isn't available - not a Python exception, so no `try`/`except` in this process could ever catch it. A subprocess is the only way to find that out safely: it is a process we can afford to lose. The result is cached so this only costs a subprocess once, not once per frame.
+
+**Context.** Story 9/10 asked for `--check` to report hand-tracking availability truthfully. The cheap check (`importlib.util.find_spec("mediapipe")` plus a model file on disk) said "available" on this machine while the real thing would abort the process the moment it ran - the worst possible thing for a diagnostic command to report, since it sends a confused user chasing a bug that is actually a known, working-as-designed absence.
+
+**Consequence.** `--check` costs one extra subprocess spawn the first time hand backends are probed (cached after that), and a user who never asked for `--track-hands` never pays it - the probe only runs from `--check` and from `create_hand_tracker("auto", ...)`, both `deep=True` paths. In exchange, `--track-hands` either shows real fingertips or shows nothing, never something in between that looks real but isn't, and a crash that would otherwise kill the whole app is contained to a disposable subprocess instead.
+
+**Revisit when.** A mediapipe release fixes the native abort (at which point the probe becomes pure overhead and could go back to the cheap check), or a second native-crash-prone dependency shows up elsewhere in the pipeline, which would be the signal to generalize `mediapipe_hands_is_safe()`'s subprocess-probe pattern into something shared rather than hand-tracking-specific.
+
+
+---
+
+## D11 — mediapipe is pinned below 1.0, because 1.x cannot do hand tracking here
+
+**Decision.** `mediapipe>=0.10,<1.0` in both `pyproject.toml`'s `[mediapipe]` extra and `requirements.txt`, rather than the previous open-ended `mediapipe>=0.10`.
+
+**Context.** D10 describes the native abort: on mediapipe 1.0.1 the hand graph's palm detector kills the process outright, and the out-of-process probe exists to contain that. What D10 does not say is that the *packaging* was still steering people straight into it. `>=0.10` resolves to the newest release, so a fresh `./setup.sh` installed 1.0.1 and hand tracking silently degraded to "no dots" on every new machine - the probe faithfully catching a problem the dependency spec kept handing it.
+
+Verified directly, in a throwaway virtualenv so nothing working was risked:
+
+| | mediapipe 1.0.1 | mediapipe 0.10.35 |
+| --- | --- | --- |
+| `HandLandmarker` construction | aborts the process (`Check failed: service_`) | succeeds |
+| Hand inference (`detect_for_video`) | never reached | works, ~5.7 ms/frame |
+| `ImageSegmenter` (the background blur) | works | works |
+
+Measured in the real pipeline after pinning: the `track` stage costs 7.12 ms mean / 7.40 ms p95 at 1280x720, taking total processing to 13.84 ms against the 33 ms budget - comfortably inside it, and squarely in the 5-15 ms the design predicted.
+
+**Consequence.** Fingertip tracking works out of the box instead of being available-but-inert. Background blur is unaffected; 0.10.x additionally still ships the legacy `solutions.selfie_segmentation` graph with its own bundled model, so segmentation degrades *less* badly there than on 1.x when no `.tflite` has been downloaded. The cost is that this project no longer tracks the newest mediapipe.
+
+**Revisit when.** A 1.x release fixes the hand-graph abort. Test it the cheap way first - a throwaway virtualenv plus a subprocess that constructs a `HandLandmarker` and runs one `detect_for_video` - because construction succeeding does not prove inference does, which is exactly the limit `mediapipe_hands_is_safe()`'s docstring calls out. When it passes, lift the ceiling and the probe can go back to being cheap.
