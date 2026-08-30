@@ -112,3 +112,250 @@ def test_face_and_hand_models_do_not_collide_in_one_cache(tmp_path, monkeypatch)
 
     assert find_face_model().name == "face_landmarker.task"
     assert find_hand_model().name == "hand_landmarker.task"
+
+
+# --------------------------------------------------------------------------- #
+# MediaPipeFaceTracker, against a fake mediapipe
+# --------------------------------------------------------------------------- #
+class _FakeLandmark:
+    def __init__(self, x: float, y: float, z: float = 0.0) -> None:
+        self.x, self.y, self.z = x, y, z
+
+
+class _FakeFaceResult:
+    def __init__(self, face_landmarks) -> None:
+        self.face_landmarks = face_landmarks
+
+
+class _FakeFaceLandmarker:
+    def __init__(self, result) -> None:
+        self.result = result
+        self.timestamps: list[int] = []
+        self.closed = 0
+
+    def detect_for_video(self, image, timestamp_ms):
+        self.timestamps.append(int(timestamp_ms))
+        return self.result
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _install_fake_mediapipe_face(monkeypatch, result, box) -> None:
+    """Minimal fake mediapipe exposing only what MediaPipeFaceTracker touches."""
+    import sys
+    import types
+
+    landmarker = _FakeFaceLandmarker(result)
+    box.append(landmarker)
+
+    vision = types.ModuleType("mediapipe.tasks.python.vision")
+
+    class _RunningMode:
+        VIDEO = "video"
+
+    class _FaceLandmarkerOptions:
+        _FIELDS = frozenset({
+            "base_options", "running_mode", "num_faces",
+            "min_face_detection_confidence", "min_face_presence_confidence",
+            "min_tracking_confidence", "output_face_blendshapes",
+            "output_facial_transformation_matrixes", "result_callback",
+        })
+
+        def __init__(self, **kwargs):
+            unknown = set(kwargs) - self._FIELDS
+            if unknown:
+                raise TypeError(f"unexpected keyword argument(s): {sorted(unknown)}")
+            self.kwargs = kwargs
+
+    class _FaceLandmarker:
+        @staticmethod
+        def create_from_options(options):
+            landmarker.options = options
+            return landmarker
+
+    vision.RunningMode = _RunningMode
+    vision.FaceLandmarkerOptions = _FaceLandmarkerOptions
+    vision.FaceLandmarker = _FaceLandmarker
+
+    mp_python = types.ModuleType("mediapipe.tasks.python")
+
+    class _BaseOptions:
+        def __init__(self, model_asset_path=None):
+            self.model_asset_path = model_asset_path
+
+    mp_python.BaseOptions = _BaseOptions
+    mp_python.vision = vision
+
+    tasks = types.ModuleType("mediapipe.tasks")
+    tasks.python = mp_python
+
+    mp = types.ModuleType("mediapipe")
+
+    class _ImageFormat:
+        SRGB = "srgb"
+
+    class _Image:
+        def __init__(self, image_format=None, data=None):
+            self.image_format, self.data = image_format, data
+
+    mp.ImageFormat = _ImageFormat
+    mp.Image = _Image
+    mp.tasks = tasks
+
+    for name, mod in (
+        ("mediapipe", mp),
+        ("mediapipe.tasks", tasks),
+        ("mediapipe.tasks.python", mp_python),
+        ("mediapipe.tasks.python.vision", vision),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def _landmarks_for_pose(rvec, tvec, width=640, height=480):
+    """Project the canonical model at a known pose, then hand those back as
+    normalized landmarks -- so a correct solve must recover (rvec, tvec)."""
+    import cv2
+    from zoomblur.faces import _ANCHOR_LANDMARKS, _MODEL_POINTS, _camera_matrix
+
+    pts, _ = cv2.projectPoints(
+        _MODEL_POINTS, np.asarray(rvec, dtype=np.float64),
+        np.asarray(tvec, dtype=np.float64),
+        _camera_matrix(width, height), np.zeros((4, 1)),
+    )
+    pts = pts.reshape(-1, 2)
+    landmarks = [_FakeLandmark(0.0, 0.0) for _ in range(max(_ANCHOR_LANDMARKS) + 1)]
+    for slot, index in enumerate(_ANCHOR_LANDMARKS):
+        landmarks[index] = _FakeLandmark(pts[slot][0] / width, pts[slot][1] / height)
+    return landmarks
+
+
+def test_solvepnp_recovers_a_known_pose(tmp_path, monkeypatch) -> None:
+    """THE test for this task: project the canonical face at a known rotation,
+    feed the projection back, and require the solve to return that rotation.
+    A mask that is merely 'somewhere on the face' would pass a weaker test.
+    """
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    truth_r = (0.0, 0.35, 0.0)   # yawed right
+    truth_t = (0.0, 0.0, 600.0)
+    box: list = []
+    _install_fake_mediapipe_face(
+        monkeypatch,
+        _FakeFaceResult([_landmarks_for_pose(truth_r, truth_t)]),
+        box,
+    )
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    pose = tracker.track(make_frame(640, 480))
+    tracker.close()
+
+    assert pose is not None
+    assert pose.rotation == pytest.approx(truth_r, abs=0.05)
+    assert pose.translation == pytest.approx(truth_t, rel=0.05)
+    assert len(pose.anchors) == len(_ANCHOR_LANDMARKS)
+
+
+def test_no_face_detected_reports_none(tmp_path, monkeypatch) -> None:
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    box: list = []
+    _install_fake_mediapipe_face(monkeypatch, _FakeFaceResult([]), box)
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    assert tracker.track(make_frame(96, 64)) is None
+    tracker.close()
+
+
+def test_a_truncated_landmark_list_reports_none(tmp_path, monkeypatch) -> None:
+    """Fewer landmarks than the highest anchor index must be dropped, never
+    indexed off the end."""
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    box: list = []
+    _install_fake_mediapipe_face(
+        monkeypatch, _FakeFaceResult([[_FakeLandmark(0.5, 0.5)] * 10]), box
+    )
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    assert tracker.track(make_frame(96, 64)) is None
+    tracker.close()
+
+
+def test_timestamps_strictly_increase(tmp_path, monkeypatch) -> None:
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    box: list = []
+    _install_fake_mediapipe_face(
+        monkeypatch,
+        _FakeFaceResult([_landmarks_for_pose((0.0, 0.0, 0.0), (0.0, 0.0, 600.0))]),
+        box,
+    )
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    frame = make_frame(640, 480)
+    for _ in range(5):
+        tracker.track(frame)
+    tracker.close()
+
+    stamps = box[0].timestamps
+    assert len(stamps) == 5
+    assert all(b > a for a, b in zip(stamps, stamps[1:]))
+
+
+def test_raises_importerror_without_a_model(tmp_path, monkeypatch) -> None:
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    box: list = []
+    _install_fake_mediapipe_face(monkeypatch, _FakeFaceResult([]), box)
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_FACE_MODEL", raising=False)
+
+    with pytest.raises(ImportError):
+        MediaPipeFaceTracker()
+
+
+def test_close_is_idempotent_and_releases_the_handle(tmp_path, monkeypatch) -> None:
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    box: list = []
+    _install_fake_mediapipe_face(monkeypatch, _FakeFaceResult([]), box)
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    tracker.close()
+    tracker.close()
+    assert box[0].closed == 1
+
+
+def test_camera_matrix_uses_width_as_focal_and_centres_the_principal_point() -> None:
+    from zoomblur.faces import _camera_matrix
+
+    k = _camera_matrix(640, 480)
+    assert k[0, 0] == k[1, 1] == 640.0
+    assert (k[0, 2], k[1, 2]) == (320.0, 240.0)
+    assert k[2, 2] == 1.0
+
+
+def test_track_after_close_returns_none(tmp_path, monkeypatch) -> None:
+    """The post-close guard returns None, never an assertion that python -O
+    would strip -- a call into a freed native graph must not raise."""
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    box: list = []
+    _install_fake_mediapipe_face(monkeypatch, _FakeFaceResult([]), box)
+
+    tracker = MediaPipeFaceTracker(model_path=model)
+    tracker.close()
+    assert tracker.track(make_frame(96, 64)) is None

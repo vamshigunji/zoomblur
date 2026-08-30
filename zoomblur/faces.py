@@ -162,3 +162,179 @@ def find_face_model() -> pathlib.Path | None:
     from zoomblur.segmentation import _find_model  # noqa: PLC0415 - sibling helper
 
     return _find_model(ENV_FACE_MODEL, ".task", ("face",))
+
+
+def _camera_matrix(width: int, height: int) -> np.ndarray:
+    """Intrinsics for an uncalibrated webcam.
+
+    Focal length is approximated by the image width and the principal point
+    is placed at the image centre.  That is the standard rough guess, and it
+    is fine here because the mask only has to look right, not to measure
+    anything: an error in focal length changes the apparent depth of the
+    solve, not whether the mask follows the face.
+    """
+    return np.array(
+        [[float(width), 0.0, width / 2.0],
+         [0.0, float(width), height / 2.0],
+         [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+
+
+class MediaPipeFaceTracker:
+    """MediaPipe ``FaceLandmarker`` in VIDEO mode, reduced to one pose.
+
+    Needs a ``face_landmarker.task`` already on disk; nothing is downloaded.
+
+    Raises
+    ------
+    ImportError
+        If ``mediapipe`` is not installed, no model file can be found, or the
+        landmarker cannot be constructed.  Note that on some mediapipe builds
+        a graph aborts the *process* rather than raising -- see
+        :func:`face_tracking_is_safe`, which is why nothing constructs this
+        class without probing first.
+    """
+
+    name: str = "mediapipe"
+
+    def __init__(
+        self,
+        *,
+        model_path: "str | os.PathLike[str] | None" = None,
+        inference_width: int = _INFERENCE_WIDTH,
+    ) -> None:
+        self.inference_width = max(64, min(1024, int(inference_width)))
+        self._small: np.ndarray | None = None
+        self._rgb: np.ndarray | None = None
+        self._frame_index = 0
+        self._closed = False
+        self._landmarker: Any = None
+
+        try:
+            import mediapipe as mp  # noqa: PLC0415 - deliberately lazy
+        except Exception as exc:  # noqa: BLE001 - mediapipe can fail loudly on import
+            raise ImportError(f"mediapipe is not usable: {exc}") from exc
+        self._mp = mp
+
+        model = pathlib.Path(model_path).expanduser() if model_path is not None else find_face_model()
+        if model is None or not model.is_file():
+            from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+            raise ImportError(
+                "no face landmarker model found; put face_landmarker.task in "
+                f"{cache_dir()} or point {ENV_FACE_MODEL} at one"
+            )
+        self.model_path = model
+        self._landmarker = self._build(model)
+        logger.info("Face tracker: mediapipe (%s)", model.name)
+
+    def _build(self, model: pathlib.Path) -> Any:
+        from mediapipe.tasks import python as mp_python  # noqa: PLC0415
+        from mediapipe.tasks.python import vision  # noqa: PLC0415
+
+        return vision.FaceLandmarker.create_from_options(
+            vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(model)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_faces=1,
+            )
+        )
+
+    def track(self, frame_bgr: np.ndarray) -> "FacePose | None":
+        width, height = _validate_bgr(frame_bgr)
+        if self._landmarker is None:  # pragma: no cover - closed tracker
+            return None
+        small = self._downscaled(frame_bgr)
+        rgb = self._to_rgb(small)
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        # A frame counter, not a wall clock: VIDEO mode rejects a timestamp
+        # that does not strictly increase, and a wall clock can repeat.
+        self._frame_index += 1
+        result = self._landmarker.detect_for_video(
+            image, self._frame_index * _TIMESTAMP_STEP_MS
+        )
+        return self._to_pose(result, width, height)
+
+    @staticmethod
+    def _to_pose(result: Any, width: int, height: int) -> "FacePose | None":
+        """Solve the head pose from six rigid landmarks.
+
+        The landmarks arrive normalized to the *inference* image, and because
+        the downscale preserves aspect ratio they are equally valid against
+        the full frame -- so they are scaled by the full frame's size here,
+        which is the size the camera matrix is built for.
+        """
+        faces = getattr(result, "face_landmarks", None) or []
+        if not faces:
+            return None
+        landmarks = faces[0]
+        if len(landmarks) <= max(_ANCHOR_LANDMARKS):
+            logger.debug("Skipping a face with only %d landmarks", len(landmarks))
+            return None
+
+        image_points = np.array(
+            [
+                (landmarks[i].x * width, landmarks[i].y * height)
+                for i in _ANCHOR_LANDMARKS
+            ],
+            dtype=np.float64,
+        )
+        ok, rvec, tvec = cv2.solvePnP(
+            _MODEL_POINTS,
+            image_points,
+            _camera_matrix(width, height),
+            np.zeros((4, 1), dtype=np.float64),
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok:
+            # No pose, no mask, no guess.
+            logger.debug("solvePnP did not converge for this frame")
+            return None
+        return FacePose(
+            rotation=tuple(float(v) for v in rvec.reshape(3)),
+            translation=tuple(float(v) for v in tvec.reshape(3)),
+            anchors=tuple((float(x), float(y)) for x, y in image_points),
+            score=1.0,
+        )
+
+    def _downscaled(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Resize to ``inference_width`` into a reusable buffer, keeping aspect."""
+        height, width = frame_bgr.shape[:2]
+        if width <= self.inference_width:
+            return frame_bgr
+        target_w = self.inference_width
+        target_h = max(1, int(round(height * target_w / width)))
+        buf = self._small
+        if buf is None or buf.shape != (target_h, target_w, 3) or buf.dtype != frame_bgr.dtype:
+            buf = np.empty((target_h, target_w, 3), dtype=frame_bgr.dtype)
+            self._small = buf
+        cv2.resize(frame_bgr, (target_w, target_h), dst=buf, interpolation=cv2.INTER_AREA)
+        return buf
+
+    def _to_rgb(self, small_bgr: np.ndarray) -> np.ndarray:
+        height, width = small_bgr.shape[:2]
+        buf = self._rgb
+        if buf is None or buf.shape != (height, width, 3):
+            buf = np.empty((height, width, 3), dtype=np.uint8)
+            self._rgb = buf
+        cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB, dst=buf)
+        return buf
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        landmarker, self._landmarker = self._landmarker, None
+        if landmarker is None:
+            return
+        try:
+            landmarker.close()
+        except Exception:  # noqa: BLE001 - teardown must never propagate
+            logger.debug("%s: error while closing the landmarker", self.name, exc_info=True)
+
+    def __enter__(self) -> "MediaPipeFaceTracker":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
