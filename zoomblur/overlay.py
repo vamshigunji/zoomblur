@@ -55,8 +55,10 @@ PLACEHOLDER_MASK_SIZE: Final[tuple[int, int]] = (400, 160)
 #: Larger covers more of the face; too large and it detaches at the edges.
 MASK_WIDTH_RATIO: Final[float] = 1.35
 
-#: Millimetres to push the mask plane out along the face normal, so it sits
-#: on the face rather than inside it. Too small and the nose pokes through.
+#: Millimetres to lift the mask plane toward the viewer from the outer-eye-
+#: corner depth (``_MODEL_POINTS``' z = -26), so it sits proud of the eye
+#: sockets rather than coplanar with them. Too large and it floats visibly
+#: off the face.
 MASK_FORWARD_OFFSET: Final[float] = 12.0
 
 _mask_cache: dict[str | None, np.ndarray] = {}
@@ -302,7 +304,10 @@ def draw_face_mask(
     """
     if pose is None:
         return canvas
-    from zoomblur.faces import _MODEL_POINTS, _camera_matrix  # noqa: PLC0415 - avoids a circular import
+    # Deferred to match this module's existing convention for sibling imports
+    # (see load_mask_rgba / faces.find_face_model), not to break an import
+    # cycle -- faces.py does not import overlay.py.
+    from zoomblur.faces import _MODEL_POINTS, _camera_matrix  # noqa: PLC0415
 
     height, width = canvas.shape[:2]
     eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])  # outer eye corners, 33 -> 263

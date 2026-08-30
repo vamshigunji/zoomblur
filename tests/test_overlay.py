@@ -414,12 +414,46 @@ def test_a_none_pose_draws_nothing() -> None:
 
 
 def test_transparent_regions_leave_the_canvas_alone() -> None:
-    """Alpha must be honoured -- an opaque paste would black out the eyes."""
+    """Alpha must be honoured -- an opaque paste would black out the eyes.
+
+    The mask's footprint is a small fraction of a 640x480 frame, so "some
+    pixel somewhere is still 90" is true even with alpha forced fully opaque
+    -- it proves nothing. Scope the check to the mask's own bounding box:
+    within it, some pixels must still be background (the eye holes) and some
+    must have been painted.
+    """
     from zoomblur.overlay import draw_face_mask, load_mask_rgba
 
     canvas = _grey(640, 480)
+    before = canvas.copy()
     draw_face_mask(canvas, _front_pose(), load_mask_rgba(None))
-    assert (canvas == 90).any(), "the whole canvas was overpainted"
+
+    changed = np.argwhere(np.any(canvas != before, axis=2))
+    assert changed.size, "nothing was drawn"
+    (y0, x0), (y1, x1) = changed.min(axis=0), changed.max(axis=0)
+    footprint = canvas[y0 : y1 + 1, x0 : x1 + 1]
+    assert (footprint == 90).any(), "the eye holes were painted over"
+    assert (footprint != 90).any(), "nothing was painted within the mask's own footprint"
+
+
+def test_a_degenerate_pose_draws_nothing() -> None:
+    """A pose whose mask plane lands exactly on the camera (Z=0, a division
+    by zero in the perspective projection) must draw nothing rather than
+    raise or hand OpenCV non-finite coordinates.
+
+    With rotation=(0,0,0), camera-space Z of the mask plane is
+    ``_MODEL_POINTS[2][2] + MASK_FORWARD_OFFSET + translation.z`` = -26 + 12
+    + translation.z, so translation.z = 14.0 zeroes it out.
+    """
+    from zoomblur.faces import FacePose
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    degenerate_pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 14.0),
+                                anchors=((0.0, 0.0),) * 6, score=1.0)
+    canvas = _grey(640, 480)
+    before = canvas.copy()
+    draw_face_mask(canvas, degenerate_pose, load_mask_rgba(None))
+    assert np.array_equal(canvas, before)
 
 
 def test_the_mask_respects_mirroring() -> None:
