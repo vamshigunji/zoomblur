@@ -306,3 +306,58 @@ def test_the_panel_follows_mirroring() -> None:
     assert tuple(int(c) for c in plain[50, 20]) == WHITE
     assert tuple(int(c) for c in mirrored[50, 79]) == WHITE
     assert tuple(int(c) for c in mirrored[50, 20]) != WHITE
+
+
+# ---------------------------------------------------------------------------
+# mask asset loading
+# ---------------------------------------------------------------------------
+
+
+def test_placeholder_mask_is_bgra_with_transparent_and_opaque_regions() -> None:
+    from zoomblur.overlay import load_mask_rgba
+
+    mask = load_mask_rgba(None)
+    assert mask.ndim == 3 and mask.shape[2] == 4
+    assert mask.dtype == np.uint8
+    alpha = mask[:, :, 3]
+    assert alpha.max() == 255, "the mask has no opaque pixels"
+    assert alpha.min() == 0, "the mask has no transparent pixels (eye holes?)"
+
+
+def test_a_three_channel_png_gains_an_opaque_alpha(tmp_path) -> None:
+    import cv2
+
+    from zoomblur.overlay import load_mask_rgba
+
+    path = tmp_path / "mask.png"
+    cv2.imwrite(str(path), np.full((20, 40, 3), 128, dtype=np.uint8))
+    mask = load_mask_rgba(str(path))
+    assert mask.shape == (20, 40, 4)
+    assert (mask[:, :, 3] == 255).all()
+
+
+def test_a_missing_file_falls_back_to_the_placeholder(tmp_path, caplog) -> None:
+    import logging
+
+    from zoomblur.overlay import load_mask_rgba
+
+    with caplog.at_level(logging.WARNING, logger="zoomblur.overlay"):
+        mask = load_mask_rgba(str(tmp_path / "nope.png"))
+    assert mask.shape[2] == 4
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_an_unreadable_file_falls_back_to_the_placeholder(tmp_path) -> None:
+    from zoomblur.overlay import load_mask_rgba
+
+    junk = tmp_path / "notanimage.png"
+    junk.write_bytes(b"this is not a PNG")
+    assert load_mask_rgba(str(junk)).shape[2] == 4
+
+
+def test_loading_is_cached_by_path(tmp_path) -> None:
+    from zoomblur.overlay import load_mask_rgba
+
+    first = load_mask_rgba(None)
+    second = load_mask_rgba(None)
+    assert first is second, "the hot path must not re-decode every frame"

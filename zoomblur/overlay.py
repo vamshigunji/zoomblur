@@ -17,6 +17,7 @@ Design contract
 
 from __future__ import annotations
 
+import logging
 from typing import Final, Sequence
 
 import cv2
@@ -24,7 +25,15 @@ import numpy as np
 
 from zoomblur.hands import Fingertips
 
-__all__ = ["draw_fingertips", "TIP_COLORS", "PANEL_COLOR"]
+__all__ = [
+    "draw_fingertips",
+    "TIP_COLORS",
+    "PANEL_COLOR",
+    "load_mask_rgba",
+    "PLACEHOLDER_MASK_SIZE",
+]
+
+logger = logging.getLogger(__name__)
 
 #: One BGR colour per fingertip, thumb -> pinky.  Distinct hues are what let you
 #: check the finger ordering at a glance instead of trusting it.
@@ -35,6 +44,56 @@ TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
     (80, 80, 255),    # thumb - red
     (80, 200, 255),   # index - orange
 )
+
+#: Size of the drawn placeholder mask, in pixels.
+PLACEHOLDER_MASK_SIZE: Final[tuple[int, int]] = (400, 160)
+
+_mask_cache: dict[str | None, np.ndarray] = {}
+
+
+def _placeholder_mask() -> np.ndarray:
+    """Draw a generic domino/eye mask.
+
+    Code, not artwork: this repository ships no third-party character art, and
+    a drawn default means the feature works and is testable with no file on
+    disk.  Point ``--face-mask-image`` at your own PNG to replace it.
+    """
+    width, height = PLACEHOLDER_MASK_SIZE
+    mask = np.zeros((height, width, 4), dtype=np.uint8)
+    cv2.ellipse(mask, (width // 2, height // 2), (width // 2 - 4, height // 2 - 4),
+                0, 0, 360, (20, 20, 20, 255), -1, cv2.LINE_AA)
+    # Eye holes: fully transparent, so the wearer's eyes show through.
+    for cx in (int(width * 0.31), int(width * 0.69)):
+        cv2.ellipse(mask, (cx, height // 2), (int(width * 0.11), int(height * 0.20)),
+                    0, 0, 360, (0, 0, 0, 0), -1, cv2.LINE_AA)
+    return mask
+
+
+def load_mask_rgba(path: "str | None") -> np.ndarray:
+    """Return an HxWx4 BGRA mask image, cached by path.
+
+    A missing, unreadable or non-image file logs a warning and falls back to
+    the placeholder rather than raising: a cosmetic asset problem must never
+    be able to stop the camera.
+    """
+    key = path or None
+    cached = _mask_cache.get(key)
+    if cached is not None:
+        return cached
+    image = None
+    if key is not None:
+        image = cv2.imread(key, cv2.IMREAD_UNCHANGED)
+        if image is None:
+            logger.warning("Could not read mask image %s; using the built-in mask", key)
+        elif image.ndim == 3 and image.shape[2] == 3:
+            image = np.dstack([image, np.full(image.shape[:2], 255, np.uint8)])
+        elif image.ndim != 3 or image.shape[2] != 4:
+            logger.warning("Mask image %s is not BGR or BGRA; using the built-in mask", key)
+            image = None
+    if image is None:
+        image = _placeholder_mask()
+    _mask_cache[key] = image
+    return image
 
 
 def _gradient_line(
