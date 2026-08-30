@@ -671,3 +671,39 @@ def test_hand_hint_when_everything_works() -> None:
     from zoomblur.cli import _hand_hint
 
     assert _hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), True) == []
+
+
+def test_preview_key_legend_stays_in_sync(capsys) -> None:
+    """Third stale-copy instance on this branch (_STAGES was the second, M7).
+
+    ui._LEGEND is the source of truth for the preview keys. cli.py restates
+    it twice more -- the startup banner and --help's epilog -- because
+    build_parser() must stay cv2-free for --help to stay instant, so neither
+    copy can just import ui._LEGEND. Guard both by key instead of by string,
+    so the next key added to _LEGEND fails this instead of shipping silently.
+    """
+    import re
+    import types
+
+    from zoomblur.cli import _describe_start
+    from zoomblur.ui import _LEGEND
+
+    keys = [token.split()[0] for token in _LEGEND.split(" | ")]
+
+    def _has_key(text: str, key: str) -> bool:
+        # Word-boundary match for alnum keys: single-letter keys like "t" or
+        # "s" are substrings of ordinary words ("strength", "save"), so a
+        # plain `key in text` check would pass even with the key missing.
+        # "+/-" has no word boundary of its own, so fall back to substring.
+        if not key.isalnum():
+            return key in text
+        return re.search(rf"\b{re.escape(key)}\b", text) is not None
+
+    epilog = build_parser().epilog
+    for key in keys:
+        assert _has_key(epilog, key), f"{key!r} missing from --help's epilog"
+
+    _describe_start(types.SimpleNamespace(), Settings(show_preview=True).clamped(), "fake")
+    banner = capsys.readouterr().out
+    for key in keys:
+        assert _has_key(banner, key), f"{key!r} missing from the startup banner"

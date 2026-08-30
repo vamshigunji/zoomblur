@@ -139,7 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Flags override the saved configuration; the effective settings are "
             "written back on a clean exit. Preview keys: q/ESC quit, b toggle "
-            "blur, +/- adjust blur, s save, h toggle the HUD."
+            "blur, +/- adjust blur, t toggle fingertip tracking, s save, "
+            "h toggle the HUD."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -639,7 +640,7 @@ def _describe_start(pipeline: "Pipeline", settings: Settings, sink_label: str) -
     state = "on" if settings.blur_enabled else "off"
     _out(f"  blur        : {state} at strength {settings.blur_strength}")
     if settings.show_preview:
-        _out("  preview     : q/ESC quit  b blur  +/- strength  s save  h HUD")
+        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  s save  h HUD")
     else:
         _out("  preview     : disabled (Ctrl-C to stop)")
     _out("")
