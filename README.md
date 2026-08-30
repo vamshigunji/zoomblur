@@ -192,7 +192,7 @@ The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `trk` / `blu
 
 ### Fingertip tracking
 
-`--track-hands` tracks the **thumb and index fingertip** of each detected hand and draws a colour-coded dot on each in the preview window, up to `--max-hands` hands (default 2, 1–4). When two hands are visible it also draws two lines between them — thumb to thumb and index to index — each in that finger's colour, following your hands as they move. With one hand you get the dots only: a line would claim a relationship to a point that isn't there. It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
+`--track-hands` tracks the **thumb and index fingertip** of each detected hand and draws a colour-coded dot on each in the preview window, up to `--max-hands` hands (default 2, 1–4). Each hand is also drawn with its own thumb-to-index span, fading from the thumb's red to the index's orange. When two hands are visible, they are additionally joined thumb-to-thumb and index-to-index in those same colours — so both hands up closes a quadrilateral that follows your hands as they move. It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
 
 It needs both mediapipe and a hand landmark model on disk:
 

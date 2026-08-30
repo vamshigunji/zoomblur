@@ -118,27 +118,27 @@ def test_two_hands_are_joined_thumb_to_thumb_and_index_to_index() -> None:
     assert not canvas[50, 50].any(), "a line was drawn where neither span runs"
 
 
-def test_one_hand_paints_its_dots_and_nothing_else() -> None:
-    """A line asserts a relationship between two points; with one hand there
-    is no second point, so a line would be a claim about nothing.
+def test_one_hand_paints_only_its_own_dots_and_span() -> None:
+    """One hand gets its two dots and the thumb->index span joining them --
+    and nothing anywhere else.
 
-    Asserting a single probe pixel is blank proves nothing here -- with one
-    hand there is no cross-hand span, so no plausible bug paints that exact
-    pixel. Instead: mask out the two dots and require the rest of the canvas
-    to be untouched, which catches ANY spurious stroke, including a
-    thumb-to-index "pinch" line drawn within the one hand.
+    Probing a single pixel would prove little, so this masks the corridor the
+    legitimate span occupies and requires the whole remaining canvas to be
+    untouched. That still catches a cross-hand span drawn against a
+    non-existent second hand, which is the failure this guards.
     """
     canvas = _blank()
+    # Both tips on one vertical line at x=20, so the legitimate span is a
+    # narrow column and everything outside it is unambiguously spurious.
     draw_fingertips(canvas, (_hand((0.2, 0.2), (0.2, 0.8)),), radius=4)
 
-    assert canvas[20, 20].any(), "the thumb dot should still be drawn"
-    assert canvas[79, 20].any(), "the index dot should still be drawn"
+    assert canvas[20, 20].any(), "the thumb dot should be drawn"
+    assert canvas[79, 20].any(), "the index dot should be drawn"
+    assert canvas[50, 20].any(), "the thumb->index span should be drawn"
 
-    # Blank the two dots (radius 4 plus the 1px rim, plus slack for anti-aliasing).
     rest = canvas.copy()
-    for cy, cx in ((20, 20), (79, 20)):
-        rest[max(0, cy - 7) : cy + 8, max(0, cx - 7) : cx + 8] = 0
-    assert not rest.any(), "something was drawn outside the two fingertip dots"
+    rest[:, max(0, 20 - 8) : 20 + 9] = 0  # the whole legitimate column
+    assert not rest.any(), "something was drawn outside this hand's own span"
 
 
 def test_lines_respect_mirroring() -> None:
@@ -184,3 +184,43 @@ def test_only_the_first_two_hands_are_connected() -> None:
 
     assert canvas[20, 30].any(), "hands 0 and 1 should be joined"
     assert not canvas[20, 70].any(), "hands 1 and 2 must not be joined"
+
+
+# --------------------------------------------------------------------------- #
+# within-hand thumb -> index span
+# --------------------------------------------------------------------------- #
+def test_each_hand_is_joined_thumb_to_index_independently() -> None:
+    """Each hand's own span, so one hand is enough to get one -- unlike the
+    cross-hand spans, both endpoints are on the same hand."""
+    canvas = _blank()
+    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4)
+
+    assert canvas[20, 50].any(), "no thumb-to-index span on a single hand"
+
+
+def test_both_hands_get_their_own_span() -> None:
+    """Two hands must produce two separate spans, not one line between them."""
+    canvas = _blank()
+    hands = (_hand((0.1, 0.1), (0.4, 0.1)), _hand((0.6, 0.9), (0.9, 0.9)))
+    draw_fingertips(canvas, hands, radius=3)
+
+    assert canvas[10, 25].any(), "first hand's span missing"
+    assert canvas[89, 74].any(), "second hand's span missing"
+
+
+def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
+    """The gradient is the whole point: the line should read as belonging to
+    both dots it joins. Thumb red and index orange differ only in green
+    (80 -> 200), so green rising along the span is the signal.
+    """
+    canvas = _blank()
+    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4, thickness=3)
+
+    near_thumb = int(canvas[20, 28][1])
+    near_index = int(canvas[20, 71][1])
+    assert near_thumb < near_index, (
+        f"span is not fading thumb->index (green {near_thumb} -> {near_index})"
+    )
+    # And it really is spanning the two tip colours, not some third hue.
+    assert TIP_COLORS[0][1] <= near_thumb <= TIP_COLORS[1][1]
+    assert TIP_COLORS[0][1] <= near_index <= TIP_COLORS[1][1]

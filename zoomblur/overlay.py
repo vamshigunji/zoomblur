@@ -34,6 +34,43 @@ TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
 )
 
 
+def _gradient_line(
+    canvas: np.ndarray,
+    start: tuple[int, int],
+    end: tuple[int, int],
+    from_colour: tuple[int, int, int],
+    to_colour: tuple[int, int, int],
+    thickness: int,
+    segments: int = 16,
+) -> None:
+    """Draw a line fading from ``from_colour`` at ``start`` to ``to_colour``.
+
+    OpenCV has no gradient stroke, so this walks the span in short segments
+    and shifts the colour per segment.  Sixteen is enough that the banding is
+    invisible at preview sizes without making this a per-pixel loop on the
+    hot path.  The black rim is drawn once, as a single stroke, so segment
+    joins cannot show through it.
+    """
+    cv2.line(canvas, start, end, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+    (x0, y0), (x1, y1) = start, end
+    for step in range(segments):
+        head = step / segments
+        tail = (step + 1) / segments
+        midpoint = (head + tail) / 2.0
+        colour = tuple(
+            int(round(a + (b - a) * midpoint))
+            for a, b in zip(from_colour, to_colour)
+        )
+        cv2.line(
+            canvas,
+            (int(round(x0 + (x1 - x0) * head)), int(round(y0 + (y1 - y0) * head))),
+            (int(round(x0 + (x1 - x0) * tail)), int(round(y0 + (y1 - y0) * tail))),
+            colour,
+            thickness,
+            cv2.LINE_AA,
+        )
+
+
 def draw_fingertips(
     canvas: np.ndarray,
     hands: Sequence[Fingertips],
@@ -42,8 +79,12 @@ def draw_fingertips(
     radius: int = 6,
     thickness: int = 2,
 ) -> np.ndarray:
-    """Draw the fingertip dots, and join the first two hands thumb-to-thumb
-    and index-to-index.
+    """Draw the fingertip dots and the spans joining them.
+
+    Each hand gets its own thumb -> index span, fading from the thumb's colour
+    to the index's. When two or more hands are present, the first two are also
+    joined thumb-to-thumb and index-to-index, so both hands up closes a
+    quadrilateral.
 
     Parameters
     ----------
@@ -51,10 +92,9 @@ def draw_fingertips(
         An HxWx3 BGR image, mutated in place.
     hands:
         Trackers' output; each :class:`~zoomblur.hands.Fingertips` carries two
-        normalized ``(x, y)`` pairs, thumb then index. With two or more hands
-        the first two are joined by one line per finger, each in that
-        finger's own colour; with one hand only the dots are drawn, because a
-        line would assert a relationship to a point that is not there.
+        normalized ``(x, y)`` pairs, thumb then index. Every hand gets its own
+        thumb -> index span; with two or more hands the first two are also
+        joined per finger, each in that finger's own colour.
     mirrored:
         Pass ``True`` when ``canvas`` has already been horizontally flipped, so
         ``x`` is drawn at ``1 - x``.  Note that handedness inverts under
@@ -90,6 +130,19 @@ def draw_fingertips(
             int(round((1.0 - x if mirrored else x) * (width - 1))),
             int(round(y * (height - 1))),
         )
+
+    # Each hand's own thumb -> index span. Unlike the cross-hand spans this
+    # needs only one hand, because both endpoints are on that same hand.
+    for hand in hands:
+        tips = getattr(hand, "tips", ())
+        if len(tips) >= 2:
+            thumb_px = _pixel(tips[0])
+            index_px = _pixel(tips[1])
+            if thumb_px is not None and index_px is not None:
+                _gradient_line(
+                    canvas, thumb_px, index_px,
+                    TIP_COLORS[0], TIP_COLORS[1], line_px,
+                )
 
     # Spans first, so the dots land on top of them rather than under.
     # Only the first two hands are joined: --max-hands allows four, and
