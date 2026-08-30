@@ -24,10 +24,13 @@ import numpy as np
 
 from zoomblur.hands import Fingertips
 
-__all__ = ["draw_fingertips", "TIP_COLORS"]
+__all__ = ["draw_fingertips", "TIP_COLORS", "PANEL_COLOR"]
 
 #: One BGR colour per fingertip, thumb -> pinky.  Distinct hues are what let you
 #: check the finger ordering at a glance instead of trusting it.
+#: Fill for the quadrilateral the two hands frame between them.
+PANEL_COLOR: Final[tuple[int, int, int]] = (255, 255, 255)
+
 TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
     (80, 80, 255),    # thumb - red
     (80, 200, 255),   # index - orange
@@ -79,12 +82,13 @@ def draw_fingertips(
     radius: int = 6,
     thickness: int = 2,
 ) -> np.ndarray:
-    """Draw the fingertip dots and the spans joining them.
+    """Draw the framed panel, the spans joining the fingertips, and the dots.
 
     Each hand gets its own thumb -> index span, fading from the thumb's colour
     to the index's. When two or more hands are present, the first two are also
-    joined thumb-to-thumb and index-to-index, so both hands up closes a
-    quadrilateral.
+    joined thumb-to-thumb and index-to-index, closing a quadrilateral -- and
+    that quadrilateral is filled with :data:`PANEL_COLOR`, so the two hands
+    frame a blank panel between them. Everything outside it is untouched.
 
     Parameters
     ----------
@@ -130,6 +134,26 @@ def draw_fingertips(
             int(round((1.0 - x if mirrored else x) * (width - 1))),
             int(round(y * (height - 1))),
         )
+
+    # The framed panel goes down first, so every span and dot lands on top of
+    # it -- a fill that covered its own border would be indistinguishable from
+    # a plain white rectangle. All four corners must be usable: filling three
+    # of them would paint a confident triangle over the wrong part of the
+    # image, which is worse than painting nothing.
+    if len(hands) >= 2 and len(hands[0].tips) >= 2 and len(hands[1].tips) >= 2:
+        corners = [
+            _pixel(hands[0].tips[0]),  # first hand, thumb
+            _pixel(hands[1].tips[0]),  # second hand, thumb
+            _pixel(hands[1].tips[1]),  # second hand, index
+            _pixel(hands[0].tips[1]),  # first hand, index
+        ]
+        if all(corner is not None for corner in corners):
+            cv2.fillPoly(
+                canvas,
+                [np.array(corners, dtype=np.int32)],
+                PANEL_COLOR,
+                cv2.LINE_AA,
+            )
 
     # Each hand's own thumb -> index span. Unlike the cross-hand spans this
     # needs only one hand, because both endpoints are on that same hand.

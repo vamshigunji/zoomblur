@@ -114,8 +114,13 @@ def test_two_hands_are_joined_thumb_to_thumb_and_index_to_index() -> None:
     # Midpoints sit far from every dot (dots span at most 5px around x=20/79).
     assert canvas[20, 50].any(), "no thumb-to-thumb line"
     assert canvas[79, 50].any(), "no index-to-index line"
-    # The two lines are at different heights, so a single line cannot serve both.
-    assert not canvas[50, 50].any(), "a line was drawn where neither span runs"
+    # They must be two DIFFERENT spans, not one line serving both. Their
+    # colours are the discriminator: thumb red and index orange differ only
+    # in green (80 vs 200). (The area between them is the white panel, so
+    # "is the middle blank" no longer distinguishes anything.)
+    assert int(canvas[20, 50][1]) < int(canvas[79, 50][1]), (
+        "the two spans are not distinct thumb/index colours"
+    )
 
 
 def test_one_hand_paints_only_its_own_dots_and_span() -> None:
@@ -224,3 +229,80 @@ def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
     # And it really is spanning the two tip colours, not some third hue.
     assert TIP_COLORS[0][1] <= near_thumb <= TIP_COLORS[1][1]
     assert TIP_COLORS[0][1] <= near_index <= TIP_COLORS[1][1]
+
+
+# --------------------------------------------------------------------------- #
+# the framed panel
+# --------------------------------------------------------------------------- #
+WHITE = (255, 255, 255)
+
+
+def _grey(width: int = 100, height: int = 100, value: int = 90) -> np.ndarray:
+    """A non-black canvas, so 'left unchanged' is a meaningful assertion."""
+    return np.full((height, width, 3), value, dtype=np.uint8)
+
+
+def _square_hands() -> tuple[Fingertips, ...]:
+    """Two hands whose four tips bound an axis-aligned square, px (20,20)-(79,79)."""
+    return (_hand((0.2, 0.2), (0.2, 0.8)), _hand((0.8, 0.2), (0.8, 0.8)))
+
+
+def test_the_quadrilateral_between_two_hands_is_filled_white() -> None:
+    canvas = _grey()
+    draw_fingertips(canvas, _square_hands(), radius=3)
+
+    assert tuple(int(c) for c in canvas[50, 50]) == WHITE, "panel centre not white"
+
+
+def test_everything_outside_the_panel_is_left_exactly_as_it_was() -> None:
+    """The whole point: inside becomes white, the rest of the image is untouched."""
+    canvas = _grey()
+    before = canvas.copy()
+    draw_fingertips(canvas, _square_hands(), radius=3)
+
+    # Corners well outside the 20..79 square.
+    for y, x in ((5, 5), (5, 94), (94, 5), (94, 94), (50, 5), (5, 50)):
+        assert tuple(canvas[y, x]) == tuple(before[y, x]), f"pixel ({y},{x}) changed"
+
+
+def test_one_hand_paints_no_panel() -> None:
+    """Two points cannot enclose an area."""
+    canvas = _grey()
+    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.2, 0.8)),), radius=3)
+
+    assert tuple(int(c) for c in canvas[50, 50]) != WHITE
+
+
+def test_an_unusable_corner_suppresses_the_panel() -> None:
+    """A quadrilateral needs all four corners; three would fill the wrong shape."""
+    canvas = _grey()
+    hands = (_hand((float("nan"), 0.2), (0.2, 0.8)), _hand((0.8, 0.2), (0.8, 0.8)))
+    draw_fingertips(canvas, hands, radius=3)
+
+    assert tuple(int(c) for c in canvas[50, 50]) != WHITE
+
+
+def test_the_border_spans_stay_visible_on_top_of_the_panel() -> None:
+    """The frame is the point; a fill that swallowed its own border would be
+    indistinguishable from a plain white rectangle."""
+    canvas = _grey()
+    draw_fingertips(canvas, _square_hands(), radius=3, thickness=3)
+
+    left_edge = tuple(int(c) for c in canvas[50, 20])
+    assert left_edge != WHITE, "the left span was painted over by the fill"
+    assert left_edge != (90, 90, 90), "the left span is missing entirely"
+
+
+def test_the_panel_follows_mirroring() -> None:
+    """A mirrored panel drawn on the unmirrored side still looks plausible."""
+    hands = (_hand((0.05, 0.2), (0.05, 0.8)), _hand((0.35, 0.2), (0.35, 0.8)))
+
+    plain = _grey()
+    draw_fingertips(plain, hands, radius=3)
+    mirrored = _grey()
+    draw_fingertips(mirrored, hands, mirrored=True, radius=3)
+
+    # Unmirrored the panel spans x=5..35; mirrored it spans x=64..94.
+    assert tuple(int(c) for c in plain[50, 20]) == WHITE
+    assert tuple(int(c) for c in mirrored[50, 79]) == WHITE
+    assert tuple(int(c) for c in mirrored[50, 20]) != WHITE
