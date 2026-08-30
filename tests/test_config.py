@@ -387,3 +387,45 @@ def test_a_config_written_before_this_feature_still_loads(tmp_path) -> None:
     assert loaded.blur_strength == 42
     assert loaded.hand_tracking is False
     assert loaded.max_hands == 2
+
+
+# --------------------------------------------------------------------------- #
+# face mask overlay
+# --------------------------------------------------------------------------- #
+def test_face_mask_is_off_by_default() -> None:
+    """Face tracking is CPU an ordinary blur session should not pay for."""
+    assert Settings().face_mask is False
+    assert Settings().face_mask_path == ""
+
+
+def test_face_mask_coerces_loose_json_values() -> None:
+    assert Settings(face_mask="yes").clamped().face_mask is True
+    assert Settings(face_mask="off").clamped().face_mask is False
+
+
+@pytest.mark.parametrize("raw", ["nope", "maybe", [], {}])
+def test_face_mask_falls_back_to_default_on_non_bool(raw: object) -> None:
+    assert dataclasses.replace(Settings(), face_mask=raw).clamped().face_mask is False
+
+
+def test_face_mask_path_is_coerced_to_a_string() -> None:
+    assert dataclasses.replace(Settings(), face_mask_path=123).clamped().face_mask_path == "123"
+
+
+def test_face_settings_round_trip_through_json(tmp_path) -> None:
+    path = tmp_path / "config.json"
+    original = Settings(face_mask=True, face_mask_path="/tmp/mask.png")
+    save_settings(original, path)
+    loaded = load_settings(path)
+    assert loaded.face_mask is True
+    assert loaded.face_mask_path == "/tmp/mask.png"
+
+
+def test_a_config_written_before_face_tracking_still_loads(tmp_path) -> None:
+    """Old files have neither key; they must load with defaults."""
+    path = tmp_path / "config.json"
+    path.write_text('{"blur_strength": 42, "camera_index": 1}', encoding="utf-8")
+    loaded = load_settings(path)
+    assert loaded.blur_strength == 42
+    assert loaded.face_mask is False
+    assert loaded.face_mask_path == ""

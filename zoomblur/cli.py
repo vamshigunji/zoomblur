@@ -72,7 +72,7 @@ _EXIT_ERROR: Final[int] = 1
 _EXIT_CAMERA: Final[int] = 2
 _EXIT_VCAM: Final[int] = 3
 
-_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "track", "blur", "send", "total")
+_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "track", "face", "blur", "send", "total")
 
 
 # --------------------------------------------------------------------------- #

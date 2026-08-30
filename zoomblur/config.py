@@ -136,6 +136,10 @@ class Settings:
     max_hands: int = 2
     hand_confidence: float = 0.5
 
+    # -- face mask overlay (see docs/superpowers/sdd) --------------------
+    face_mask: bool = False
+    face_mask_path: str = ""
+
     # -- validation -----------------------------------------------------
     def clamped(self) -> "Settings":
         """Return a copy with every field coerced into a legal range."""
@@ -187,6 +191,8 @@ class Settings:
             hand_confidence=_clamp_float(
                 self.hand_confidence, 0.0, 1.0, defaults["hand_confidence"]
             ),
+            face_mask=_to_bool(self.face_mask, defaults["face_mask"]),
+            face_mask_path=str(self.face_mask_path),
         )
 
     # -- serialisation --------------------------------------------------
