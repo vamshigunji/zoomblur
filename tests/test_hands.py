@@ -18,12 +18,10 @@ import pytest
 from conftest import make_frame
 from zoomblur.hands import (
     INDEX,
-    MIDDLE,
-    PINKY,
-    RING,
     THUMB,
     Fingertips,
     NullHandTracker,
+    _LANDMARK_TIPS,
 )
 
 
@@ -36,8 +34,14 @@ def test_fingertips_is_frozen() -> None:
         tips.score = 0.1  # type: ignore[misc]
 
 
-def test_finger_constants_are_the_five_indices_in_thumb_to_pinky_order() -> None:
-    assert (THUMB, INDEX, MIDDLE, RING, PINKY) == (0, 1, 2, 3, 4)
+def test_finger_constants_index_tips_in_thumb_to_index_order() -> None:
+    """The constants must stay aligned with _LANDMARK_TIPS's own order.
+
+    Landmark 4 is the thumb tip and 8 the index tip, so THUMB/INDEX are the
+    0th and 1st entries of every ``Fingertips.tips``.
+    """
+    assert (THUMB, INDEX) == (0, 1)
+    assert _LANDMARK_TIPS == (4, 8)
 
 
 # --------------------------------------------------------------------------- #
@@ -54,13 +58,15 @@ def test_null_tracker_reports_no_hands_by_default() -> None:
         assert tracker.track(make_frame(96, 64)) == ()
 
 
-def test_null_tracker_in_fake_mode_returns_one_hand_of_five_tips_in_range() -> None:
+def test_null_tracker_in_fake_mode_matches_the_real_tracker_s_tip_count() -> None:
     tracker = NullHandTracker(fake=True)
     hands = tracker.track(make_frame(96, 64))
     tracker.close()
 
+    # The fake must emit the same number of tips as the real backend, or code
+    # exercised only against the fake would break on real hands.
     assert len(hands) == 1
-    assert len(hands[0].tips) == 5
+    assert len(hands[0].tips) == len(_LANDMARK_TIPS) == 2
     for x, y in hands[0].tips:
         assert 0.0 <= x <= 1.0
         assert 0.0 <= y <= 1.0
@@ -278,7 +284,7 @@ def _twenty_one_landmarks(scale: float = 1.0) -> list:
     return [_FakeLandmark(i / 100.0 * scale, i / 200.0 * scale) for i in range(21)]
 
 
-def test_mediapipe_tracker_keeps_only_the_five_fingertip_landmarks(
+def test_mediapipe_tracker_keeps_only_the_thumb_and_index_landmarks(
     tmp_path, monkeypatch
 ) -> None:
     from zoomblur.hands import MediaPipeHandTracker
@@ -297,13 +303,13 @@ def test_mediapipe_tracker_keeps_only_the_five_fingertip_landmarks(
     tracker.close()
 
     assert len(hands) == 1
-    # Indices 4, 8, 12, 16, 20 -> (index / 100, index / 200).
+    # Only landmarks 4 (thumb tip) and 8 (index tip) survive the reduction;
+    # 12/16/20 (middle/ring/pinky) must not appear. Coordinates encode their
+    # own landmark index as (index / 100, index / 200), so a wrong landmark
+    # shows up as a wrong number rather than a silently plausible point.
     assert hands[0].tips == (
         (0.04, 0.02),
         (0.08, 0.04),
-        (0.12, 0.06),
-        (0.16, 0.08),
-        (0.20, 0.10),
     )
     assert hands[0].handedness == "Left"
     assert hands[0].score == pytest.approx(0.97)
@@ -400,8 +406,8 @@ def test_mediapipe_tracker_handles_two_hands_in_one_frame(tmp_path, monkeypatch)
     tracker.close()
 
     assert len(hands) == 2
-    assert len(hands[0].tips) == 5
-    assert len(hands[1].tips) == 5
+    assert len(hands[0].tips) == 2
+    assert len(hands[1].tips) == 2
     assert hands[0].tips != hands[1].tips
     assert hands[0].handedness == "Left"
     assert hands[0].score == pytest.approx(0.9)

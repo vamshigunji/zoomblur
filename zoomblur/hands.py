@@ -1,9 +1,9 @@
-"""Fingertip tracking: find hands in a frame, report five tips each.
+"""Fingertip tracking: find hands in a frame, report thumb and index tips.
 
 This module answers exactly one question per frame: *where are the fingertips?*
 The answer is a tuple of :class:`Fingertips`, one per detected hand, each
-carrying five ``(x, y)`` pairs **normalized to the frame** in ``[0, 1]`` and
-ordered thumb -> pinky.
+carrying two ``(x, y)`` pairs **normalized to the frame** in ``[0, 1]`` and
+ordered thumb -> index.
 
 Two backends implement the :class:`HandTracker` protocol:
 
@@ -24,7 +24,7 @@ Design contract
 * Coordinates are **normalized, never pixels**.  The preview resizes frames,
   capture resolution is user-settable, and later gesture maths wants resolution
   independence; pixels would have to be re-derived at each of them.
-* Exactly five tips per hand, always, ordered thumb -> pinky.  The 21 -> 5
+* Exactly two tips per hand, always, ordered thumb -> index.  The 21 -> 2
   reduction happens at this boundary so nothing downstream can start depending
   on knuckles.
 * :func:`create_hand_tracker` never raises; it logs and steps down the chain.
@@ -68,9 +68,6 @@ __all__ = [
     "NullHandTracker",
     "THUMB",
     "INDEX",
-    "MIDDLE",
-    "RING",
-    "PINKY",
     "available_hand_backends",
     "create_hand_tracker",
     "find_hand_model",
@@ -83,15 +80,12 @@ HAND_BACKENDS: Final[tuple[str, ...]] = ("mediapipe", "none")
 #: Environment override for the hand-landmarker model lookup.
 ENV_HAND_MODEL: Final[str] = "ZOOMBLUR_HAND_MODEL"
 
-#: MediaPipe hand-landmark indices of the five fingertips, thumb -> pinky.
-_LANDMARK_TIPS: Final[tuple[int, ...]] = (4, 8, 12, 16, 20)
+#: MediaPipe hand-landmark indices of the tracked fingertips, thumb -> index.
+_LANDMARK_TIPS: Final[tuple[int, ...]] = (4, 8)
 
 #: Indices into :attr:`Fingertips.tips`.
 THUMB: Final[int] = 0
 INDEX: Final[int] = 1
-MIDDLE: Final[int] = 2
-RING: Final[int] = 3
-PINKY: Final[int] = 4
 
 _MIN_HANDS: Final[int] = 1
 _MAX_HANDS: Final[int] = 4
@@ -283,11 +277,10 @@ def available_hand_backends(*, deep: bool = False) -> list[str]:
 
 @dataclass(frozen=True)
 class Fingertips:
-    """The five fingertips of one detected hand, normalized to the frame.
+    """The thumb and index fingertips of one detected hand, normalized to the frame.
 
-    ``tips`` is always length 5 and ordered thumb -> pinky; index it with the
-    module's :data:`THUMB` / :data:`INDEX` / :data:`MIDDLE` / :data:`RING` /
-    :data:`PINKY` constants rather than raw numbers.
+    ``tips`` is always length 2 and ordered thumb -> index; index it with the
+    module's :data:`THUMB` / :data:`INDEX` constants rather than raw numbers.
 
     ``handedness`` is what the model reported for the *unmirrored* frame.  A
     mirrored preview shows a "Left" hand on the right-hand side of the image;
@@ -334,9 +327,16 @@ class NullHandTracker:
         angle = (self._frame % 60) / 60.0 * 2.0 * math.pi
         cx = 0.5 + 0.2 * math.cos(angle)
         cy = 0.5 + 0.2 * math.sin(angle)
+        # Derived from _LANDMARK_TIPS, not hardcoded: a fake that emits a
+        # different number of tips than the real backend would let code pass
+        # against the fake and break on real hands.
+        count = len(_LANDMARK_TIPS)
         tips = tuple(
-            (_clamp01(cx + 0.04 * (i - 2)), _clamp01(cy - 0.03 * abs(i - 2)))
-            for i in range(5)
+            (
+                _clamp01(cx + 0.06 * (i - (count - 1) / 2.0)),
+                _clamp01(cy - 0.04 * i),
+            )
+            for i in range(count)
         )
         return (Fingertips(tips=tips, handedness="Unknown", score=1.0),)
 
@@ -471,7 +471,7 @@ class MediaPipeHandTracker:
 
     @staticmethod
     def _to_fingertips(result: Any) -> tuple[Fingertips, ...]:
-        """Reduce MediaPipe's 21 landmarks per hand down to the five fingertips.
+        """Reduce MediaPipe's 21 landmarks per hand down to thumb and index tips.
 
         This is where "just fingertips" stops being a rendering choice and
         becomes a contract: the other sixteen landmarks never leave this
