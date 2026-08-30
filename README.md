@@ -161,7 +161,7 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `--blur N` | 0–100 | Background blur strength. |
 | `--no-blur` | — | Start with the blur disabled (pass-through video). Toggle it back with `b`. |
 | `--backend B` | `auto`, `mediapipe`, `onnx`, `none` | Segmentation backend. `auto` walks mediapipe → onnx → none. |
-| `--track-hands` / `--no-track-hands` | — | Track fingertips and show them in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-track-hands`. |
+| `--track-hands` / `--no-track-hands` | — | Track thumb + index fingertips and show them in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-track-hands`. |
 | `--max-hands N` | 1–4 | How many hands to track at once (default: 2). |
 | `--no-preview` | — | Do not open the local preview window (stop with Ctrl-C). |
 | `--dry-run` | — | Run the whole pipeline but discard frames instead of publishing them. Needs no virtual-camera backend. |
@@ -192,7 +192,7 @@ The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `trk` / `blu
 
 ### Fingertip tracking
 
-`--track-hands` draws a dot on each detected fingertip in the preview window, up to `--max-hands` hands (default 2, 1–4). It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
+`--track-hands` tracks the **thumb and index fingertip** of each detected hand and draws a colour-coded dot on each in the preview window, up to `--max-hands` hands (default 2, 1–4). When two hands are visible it also draws two lines between them — thumb to thumb and index to index — each in that finger's colour, following your hands as they move. With one hand you get the dots only: a line would claim a relationship to a point that isn't there. It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
 
 It needs both mediapipe and a hand landmark model on disk:
 
