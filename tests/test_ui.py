@@ -19,9 +19,10 @@ from zoomblur.ui import PreviewWindow
 class _StubPipeline:
     """The attributes :class:`PreviewWindow` actually reads."""
 
-    def __init__(self, settings: Settings, fingertips: tuple = ()) -> None:
+    def __init__(self, settings: Settings, fingertips: tuple = (), face_pose: Any = None) -> None:
         self.settings = settings
         self.fingertips = fingertips
+        self.face_pose = face_pose
 
     def update_settings(self, **kwargs: Any) -> Settings:
         self.settings = self.settings.replace(**kwargs)
@@ -142,3 +143,64 @@ def test_the_legend_mentions_the_tracking_key() -> None:
     from zoomblur.ui import _LEGEND
 
     assert "t" in _LEGEND and "track" in _LEGEND
+
+
+# --------------------------------------------------------------------------- #
+# the 'f' key
+# --------------------------------------------------------------------------- #
+def test_f_toggles_the_face_mask() -> None:
+    pipeline = _StubPipeline(Settings(face_mask=False).clamped())
+    window = PreviewWindow(pipeline)
+
+    assert window._handle_key(ord("f")) is True
+    assert pipeline.settings.face_mask is True
+    assert window._handle_key(ord("f")) is True
+    assert pipeline.settings.face_mask is False
+
+
+def test_compose_draws_the_face_mask_with_the_mirror_flag() -> None:
+    """Same wiring bug as fingertips would let it draw: the mirror flag must be
+    passed through or the mask lands mirrored the wrong way."""
+    pose = object()
+    pipeline = _StubPipeline(
+        Settings(mirror_preview=True, face_mask=True).clamped(), face_pose=pose
+    )
+
+    seen: dict = {}
+
+    def _spy(canvas, tracked_pose, mask_rgba, *, mirrored=False):
+        seen["pose"] = tracked_pose
+        seen["mirrored"] = mirrored
+        return canvas
+
+    import zoomblur.overlay as overlay_module
+
+    original = overlay_module.draw_face_mask
+    overlay_module.draw_face_mask = _spy
+    try:
+        window = PreviewWindow(pipeline)
+        window.show_hud = False
+        window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+    finally:
+        overlay_module.draw_face_mask = original
+
+    assert seen["pose"] is pose
+    assert seen["mirrored"] is True
+
+
+def test_compose_skips_the_face_mask_when_disabled() -> None:
+    pipeline = _StubPipeline(
+        Settings(face_mask=False, mirror_preview=False).clamped(), face_pose=object()
+    )
+    window = PreviewWindow(pipeline)
+    window.show_hud = False
+
+    canvas = window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+
+    assert not canvas.any()
+
+
+def test_the_legend_mentions_the_face_key() -> None:
+    from zoomblur.ui import _LEGEND
+
+    assert "f" in _LEGEND and "mask" in _LEGEND.lower()

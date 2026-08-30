@@ -23,6 +23,7 @@ Controls
 ``+`` / ``-``adjust blur strength by 5
 ``t``        toggle fingertip tracking (dots only ever appear here, never in
              the outgoing frame)
+``f``        toggle the face mask (preview only, never in the outgoing frame)
 ``s``        save the current settings to the user config file
 ``h``        toggle the HUD overlay
 Trackbar     "Blur" 0-100, wired to ``pipeline.update_settings``
@@ -54,7 +55,7 @@ __all__ = ["PreviewWindow"]
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _HUD_ALPHA = 0.55
 _HUD_PAD = 8
-_LEGEND = "q quit | b blur | +/- strength | t track | s save | h hud"
+_LEGEND = "q quit | b blur | +/- strength | t track | f mask | s save | h hud"
 _TRACKBAR_NAME = "Blur"
 
 _WHITE = (255, 255, 255)
@@ -282,6 +283,10 @@ class PreviewWindow:
             enabled = not bool(settings.hand_tracking)
             self._update(hand_tracking=enabled)
             logger.info("Fingertip tracking %s", "enabled" if enabled else "disabled")
+        elif key in (ord("f"), ord("F")):
+            enabled = not bool(settings.face_mask)
+            self._update(face_mask=enabled)
+            logger.info("Face mask %s", "enabled" if enabled else "disabled")
         return True
 
     def _nudge_blur(self, delta: int) -> None:
@@ -338,6 +343,8 @@ class PreviewWindow:
         settings = self._settings()
         if settings.hand_tracking:
             self._draw_fingertips(canvas, settings)
+        if settings.face_mask:
+            self._draw_face_mask(canvas, settings)
         if self.show_hud:
             self._draw_hud(canvas, timings)
         return canvas
@@ -359,6 +366,25 @@ class PreviewWindow:
         except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
             logger.debug("Fingertip overlay failed", exc_info=True)
 
+    def _draw_face_mask(self, canvas: np.ndarray, settings: Settings) -> None:
+        """Warp the mask onto the tracked face; never let a drawing bug kill the loop.
+
+        Preview-only, like :meth:`_draw_fingertips` -- this draws on the
+        window's own copy of the frame, never on the frame that reaches the
+        virtual camera.
+        """
+        from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
+
+        try:
+            overlay.draw_face_mask(
+                canvas,
+                getattr(self.pipeline, "face_pose", None),
+                overlay.load_mask_rgba(settings.face_mask_path or None),
+                mirrored=bool(settings.mirror_preview),
+            )
+        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
+            logger.debug("Face mask overlay failed", exc_info=True)
+
     def _draw_hud(self, canvas: np.ndarray, timings: "StageTimings | None") -> None:
         height, width = canvas.shape[:2]
         scale = max(0.4, min(0.75, width / 1600.0 + 0.32))
@@ -377,6 +403,8 @@ class PreviewWindow:
         if settings.hand_tracking:
             hands = len(getattr(self.pipeline, "fingertips", ()) or ())
             line2 += f"  |  hands {hands}"
+        if settings.face_mask and getattr(self.pipeline, "face_pose", None) is not None:
+            line2 += "  |  face"
 
         # --- top strip ---------------------------------------------------
         strip_h = min(height, _HUD_PAD * 2 + line_h * 2)
@@ -415,6 +443,7 @@ class PreviewWindow:
             f"cap {float(timings.capture):.1f} "
             f"seg {float(timings.segment):.1f} "
             f"trk {float(getattr(timings, 'track', 0.0)):.1f} "
+            f"fac {float(getattr(timings, 'face', 0.0)):.1f} "
             f"blur {float(timings.blur):.1f} "
             f"send {float(timings.send):.1f} ms"
         )

@@ -707,3 +707,96 @@ def test_preview_key_legend_stays_in_sync(capsys) -> None:
     banner = capsys.readouterr().out
     for key in keys:
         assert _has_key(banner, key), f"{key!r} missing from the startup banner"
+
+
+# --------------------------------------------------------------------------- #
+# face mask flags
+# --------------------------------------------------------------------------- #
+def test_face_mask_flag_turns_it_on() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+
+    args = build_parser().parse_args(["--face-mask"])
+    settings = _apply_overrides(Settings().clamped(), args)
+    assert settings.face_mask is True
+
+
+def test_no_face_mask_flag_turns_it_off() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+
+    args = build_parser().parse_args(["--no-face-mask"])
+    saved = Settings(face_mask=True).clamped()
+    assert _apply_overrides(saved, args).face_mask is False
+
+
+def test_face_mask_is_untouched_when_neither_flag_is_given() -> None:
+    """Like --track-hands, the flag is persisted, so absence must mean 'keep'."""
+    from zoomblur.cli import _apply_overrides, build_parser
+
+    args = build_parser().parse_args([])
+    saved = Settings(face_mask=True).clamped()
+    assert _apply_overrides(saved, args).face_mask is True
+
+
+def test_face_mask_image_flag_sets_the_path() -> None:
+    from zoomblur.cli import _apply_overrides, build_parser
+
+    args = build_parser().parse_args(["--face-mask-image", "/tmp/mine.png"])
+    settings = _apply_overrides(Settings().clamped(), args)
+    assert settings.face_mask_path == "/tmp/mine.png"
+
+
+def test_check_reports_face_mask(capsys, tmp_path, monkeypatch) -> None:
+    from zoomblur.cli import _cmd_check
+
+    monkeypatch.setenv("ZOOMBLUR_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("ZOOMBLUR_FACE_MODEL", raising=False)
+    _cmd_check()
+    out = capsys.readouterr().out
+    assert "face mask" in out
+
+
+def test_check_probes_face_backends_deeply(monkeypatch, capsys) -> None:
+    """--check must use the deep probe: the cheap form can advertise a backend
+    that aborts the process, which is exactly what --check exists to prevent."""
+    from zoomblur import cli
+
+    calls: list = []
+
+    def _spy(*, deep=False):
+        calls.append(deep)
+        return ["none"]
+
+    monkeypatch.setattr(cli, "available_face_backends", _spy, raising=False)
+    cli._cmd_check()
+    assert True in calls, "--check did not use deep=True"
+
+
+def test_face_hint_when_mediapipe_is_absent() -> None:
+    from zoomblur.cli import _face_hint
+
+    lines = "\n".join(_face_hint(False, None, False))
+    assert "pip install" in lines
+    assert "reinstall" not in lines.lower()
+
+
+def test_face_hint_when_the_model_is_missing() -> None:
+    from zoomblur.cli import _face_hint
+
+    lines = "\n".join(_face_hint(True, None, False))
+    assert "face_landmarker.task" in lines
+    assert "install mediapipe" not in lines  # they already have it
+
+
+def test_face_hint_when_the_probe_says_the_build_is_broken() -> None:
+    from zoomblur.cli import _face_hint
+
+    lines = "\n".join(_face_hint(True, pathlib.Path("/fake/face_landmarker.task"), False))
+    assert "crashes" in lines
+    assert "pip install" not in lines
+    assert "Drop face_landmarker.task" not in lines
+
+
+def test_face_hint_when_everything_works() -> None:
+    from zoomblur.cli import _face_hint
+
+    assert _face_hint(True, pathlib.Path("/fake/face_landmarker.task"), True) == []

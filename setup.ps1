@@ -24,6 +24,8 @@ $ModelUrl = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/sel
 $ModelMinBytes = 100000
 $HandModelUrl = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task'
 $HandModelMinBytes = 1000000
+$FaceModelUrl = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task'
+$FaceModelMinBytes = 1000000
 
 function Write-Step($m) { Write-Host "`n==> $m" -ForegroundColor White }
 function Write-Ok($m)   { Write-Host "    + $m" -ForegroundColor Green }
@@ -150,6 +152,32 @@ if ($NoModel) {
     } catch {
         Write-Warn 'download failed - --track-hands will show no dots at all.'
         Write-Warn "fetch it later from $HandModelUrl"
+    }
+}
+
+# ------------------------------------------------------------ face model ----
+
+Write-Step 'Face mask model'
+
+$FaceModelPath = Join-Path $CacheDir 'face_landmarker.task'
+
+if ($NoModel) {
+    Write-Skip 'skipped (-NoModel)'
+} elseif (-not $haveMediapipe) {
+    Write-Skip 'skipped (mediapipe is not installed)'
+} elseif ((Test-Path $FaceModelPath) -and (Get-Item $FaceModelPath).Length -ge $FaceModelMinBytes) {
+    Write-Skip "already present at $FaceModelPath"
+} else {
+    # Same story as the hand landmarker above: mediapipe 1.x ships no model of
+    # its own, so this is what turns --face-mask from "no mask, ever" into a
+    # mask that actually tracks your head.
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    try {
+        Invoke-WebRequest -Uri $FaceModelUrl -OutFile $FaceModelPath -UseBasicParsing
+        Write-Ok "downloaded to $FaceModelPath"
+    } catch {
+        Write-Warn 'download failed - --face-mask will show no mask at all.'
+        Write-Warn "fetch it later from $FaceModelUrl"
     }
 }
 

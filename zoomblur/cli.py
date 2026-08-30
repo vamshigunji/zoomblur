@@ -139,8 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Flags override the saved configuration; the effective settings are "
             "written back on a clean exit. Preview keys: q/ESC quit, b toggle "
-            "blur, +/- adjust blur, t toggle fingertip tracking, s save, "
-            "h toggle the HUD."
+            "blur, +/- adjust blur, t toggle fingertip tracking, f toggle the "
+            "face mask, s save, h toggle the HUD."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -220,6 +220,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="1-4",
         help="how many hands to track at once (default: 2)",
+    )
+    effect.add_argument(
+        "--face-mask",
+        dest="face_mask",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "warp a mask onto your tracked face in the preview window "
+            "(default: off). Preview-only - never sent to the virtual camera. "
+            "Persisted like every other setting, so --no-face-mask is how you "
+            "turn it back off"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-image",
+        dest="face_mask_image",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "PNG (with alpha) to use as the face mask instead of the built-in "
+            "placeholder"
+        ),
     )
 
     output = parser.add_argument_group("output")
@@ -307,6 +330,10 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["hand_tracking"] = args.track_hands
     if args.max_hands is not None:
         overrides["max_hands"] = args.max_hands
+    if args.face_mask is not None:
+        overrides["face_mask"] = args.face_mask
+    if args.face_mask_image is not None:
+        overrides["face_mask_path"] = args.face_mask_image
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()
@@ -431,6 +458,60 @@ def _hand_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
     return []
 
 
+def _face_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> list[str]:
+    """Explain a face-backend list that offers nothing but ``none``.
+
+    Mirrors :func:`_hand_hint` exactly -- same three causes (not installed, no
+    model, probe says this build's face graph aborts) -- because
+    :func:`zoomblur.faces.face_tracking_is_safe` is the same out-of-process
+    crash probe pattern, just for the face landmarker instead of the hand one.
+    """
+    note = [
+        "note        : the face mask is unavailable, so --face-mask will show",
+        "              no mask at all (it never fakes one).",
+    ]
+    if not installed:
+        return note + [
+            "fix         : install mediapipe with:",
+            f'                pip install "{PROG}[mediapipe]"',
+        ]
+    if model is None:
+        from zoomblur.faces import ENV_FACE_MODEL  # noqa: PLC0415
+        from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+        return note + [
+            "fix         : mediapipe is installed but has no model. Drop",
+            f"              face_landmarker.task into {cache_dir()}",
+            f"              (or point {ENV_FACE_MODEL} at one).",
+        ]
+    if not safe:
+        return note + [
+            "fix         : none available here -- mediapipe is installed and the",
+            "              model is cached, but this mediapipe build's face",
+            "              tracker crashes this Python process (the safety probe",
+            "              caught it before it could take the camera down).",
+            "              Reinstalling mediapipe or the model will not help; a",
+            "              different mediapipe/platform build might.",
+        ]
+    return []
+
+
+def available_face_backends(*, deep: bool = False) -> list[str]:
+    """Lazily-importing indirection to :func:`zoomblur.faces.available_face_backends`.
+
+    ``_cmd_check`` below calls this *bare name* rather than importing it
+    locally, so it resolves through this module's own globals at call time
+    and stays monkeypatchable at the ``cli`` boundary in tests -- a local
+    ``from zoomblur.faces import available_face_backends`` inside
+    ``_cmd_check`` would shadow any patch to ``cli.available_face_backends``
+    for the rest of that call. The import itself stays deferred, so this
+    costs nothing (no cv2) until it is actually called.
+    """
+    from zoomblur.faces import available_face_backends as _available_face_backends  # noqa: PLC0415
+
+    return _available_face_backends(deep=deep)
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -512,6 +593,35 @@ def _cmd_check() -> int:
             model = find_hand_model() if installed else None
             safe = mediapipe_hands_is_safe(model) if installed and model is not None else False
             for line in _hand_hint(installed, model, safe):
+                _out(f"  {line}")
+    _out("")
+
+    _out("face mask")
+    try:
+        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+        # deep=True for the same reason as hand tracking above: the cheap form
+        # only checks that mediapipe is importable and a model file is on
+        # disk, which is not enough to rule out a build whose face graph
+        # aborts the process. --check calls the module-level
+        # available_face_backends() (not a local import of it) so it stays
+        # monkeypatchable in tests -- see that function's docstring.
+        face_backends = list(available_face_backends(deep=True))
+    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
+        logger.debug("available_face_backends() failed", exc_info=True)
+        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
+    else:
+        _out(f"  backends    : {', '.join(face_backends)}")
+        if "mediapipe" not in face_backends:
+            from zoomblur.faces import face_tracking_is_safe, find_face_model  # noqa: PLC0415
+
+            try:
+                installed = importlib.util.find_spec("mediapipe") is not None
+            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+                installed = False
+            model = find_face_model() if installed else None
+            safe = face_tracking_is_safe(model) if installed and model is not None else False
+            for line in _face_hint(installed, model, safe):
                 _out(f"  {line}")
     _out("")
 
@@ -640,7 +750,7 @@ def _describe_start(pipeline: "Pipeline", settings: Settings, sink_label: str) -
     state = "on" if settings.blur_enabled else "off"
     _out(f"  blur        : {state} at strength {settings.blur_strength}")
     if settings.show_preview:
-        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  s save  h HUD")
+        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  f mask  s save  h HUD")
     else:
         _out("  preview     : disabled (Ctrl-C to stop)")
     _out("")
