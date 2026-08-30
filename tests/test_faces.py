@@ -359,3 +359,127 @@ def test_track_after_close_returns_none(tmp_path, monkeypatch) -> None:
     tracker = MediaPipeFaceTracker(model_path=model)
     tracker.close()
     assert tracker.track(make_frame(96, 64)) is None
+
+
+@pytest.fixture
+def _reset_face_probe():
+    import zoomblur.faces as faces_module
+
+    faces_module._probe_result = None
+    yield
+    faces_module._probe_result = None
+
+
+def test_probe_reports_safe_on_a_clean_exit(monkeypatch, _reset_face_probe, tmp_path) -> None:
+    import subprocess
+    import zoomblur.faces as faces_module
+
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, b"", b""),
+    )
+    assert faces_module.face_tracking_is_safe(tmp_path / "m.task") is True
+
+
+def test_probe_reports_unsafe_on_sigabrt(monkeypatch, _reset_face_probe, tmp_path) -> None:
+    """-6 is SIGABRT, the real-world case: a native LOG(FATAL). A `> 0` check
+    instead of `!= 0` would call this safe."""
+    import subprocess
+    import zoomblur.faces as faces_module
+
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], -6, b"", b""),
+    )
+    assert faces_module.face_tracking_is_safe(tmp_path / "m.task") is False
+
+
+def test_probe_survives_a_timeout(monkeypatch, _reset_face_probe, tmp_path) -> None:
+    import subprocess
+    import zoomblur.faces as faces_module
+
+    def _timeout(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="probe", timeout=5.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout)
+    assert faces_module.face_tracking_is_safe(tmp_path / "m.task") is False
+
+
+def test_probe_survives_an_oserror(monkeypatch, _reset_face_probe, tmp_path) -> None:
+    import subprocess
+    import zoomblur.faces as faces_module
+
+    def _boom(*a, **k):
+        raise OSError("cannot spawn")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert faces_module.face_tracking_is_safe(tmp_path / "m.task") is False
+
+
+def test_probe_result_is_cached_and_force_re_probes(monkeypatch, _reset_face_probe, tmp_path) -> None:
+    import subprocess
+    import zoomblur.faces as faces_module
+
+    calls = {"n": 0}
+
+    def _counting(*a, **k):
+        calls["n"] += 1
+        return subprocess.CompletedProcess(a[0], 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", _counting)
+    faces_module.face_tracking_is_safe(tmp_path / "m.task")
+    faces_module.face_tracking_is_safe(tmp_path / "m.task")
+    assert calls["n"] == 1, "the probe should be cached"
+    faces_module.face_tracking_is_safe(tmp_path / "m.task", force=True)
+    assert calls["n"] == 2, "force=True should re-probe"
+
+
+def test_factory_falls_back_to_null_when_the_probe_says_unsafe(
+    monkeypatch, _reset_face_probe, tmp_path
+) -> None:
+    """The regression test for the whole crash class. A raising mock is not
+    enough: create_face_tracker's chain wraps builders in a broad except, so a
+    mock that raises would be absorbed and the test would pass for the wrong
+    reason. Count constructions instead."""
+    import zoomblur.faces as faces_module
+    from zoomblur.faces import NullFaceTracker, create_face_tracker
+
+    model = tmp_path / "face_landmarker.task"
+    model.write_bytes(b"fake")
+    monkeypatch.setattr(faces_module, "find_face_model", lambda: model)
+    monkeypatch.setattr(faces_module, "face_tracking_is_safe", lambda *a, **k: False)
+
+    calls = {"n": 0}
+
+    def _record(**_kwargs):
+        calls["n"] += 1
+        raise AssertionError("MediaPipeFaceTracker must not be constructed when unsafe")
+
+    monkeypatch.setattr(faces_module, "MediaPipeFaceTracker", _record)
+
+    tracker = create_face_tracker("mediapipe")
+    assert calls["n"] == 0, "the probe gate was bypassed"
+    assert isinstance(tracker, NullFaceTracker)
+
+
+def test_factory_never_raises(monkeypatch, _reset_face_probe) -> None:
+    import zoomblur.faces as faces_module
+    from zoomblur.faces import NullFaceTracker, create_face_tracker
+
+    def _explode(**_kwargs):
+        raise RuntimeError("native library exploded")
+
+    monkeypatch.setattr(faces_module, "MediaPipeFaceTracker", _explode)
+    assert isinstance(create_face_tracker("auto"), NullFaceTracker)
+
+
+def test_available_face_backends_default_does_not_probe(monkeypatch, tmp_path) -> None:
+    import zoomblur.faces as faces_module
+
+    monkeypatch.setattr(faces_module, "find_face_model", lambda: tmp_path / "m.task")
+
+    def _must_not_run(*a, **k):
+        raise AssertionError("the cheap path must not spawn a probe")
+
+    monkeypatch.setattr(faces_module, "face_tracking_is_safe", _must_not_run)
+    assert faces_module.available_face_backends()[-1] == "none"

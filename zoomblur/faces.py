@@ -93,6 +93,31 @@ _INFERENCE_WIDTH: Final[int] = 256
 #: Milliseconds attributed to each frame for MediaPipe's VIDEO-mode clock.
 _TIMESTAMP_STEP_MS: Final[int] = 33
 
+#: Seconds to wait for the out-of-process safety probe. Chosen for a live
+#: frame loop, not for generosity: this can run inline between two frames
+#: when the user toggles the mask on, and a long stall freezes their video.
+_PROBE_TIMEOUT_S: Final[float] = 5.0
+
+#: Cached probe result; ``None`` means "not yet probed".
+_probe_result: bool | None = None
+
+#: The child program: build a landmarker, close it, exit 0.  Anything else
+#: (non-zero exit, or death by signal from a native abort) means "not safe".
+_PROBE_SOURCE: Final[str] = """
+import sys
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+landmarker = vision.FaceLandmarker.create_from_options(
+    vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=sys.argv[1]),
+        running_mode=vision.RunningMode.VIDEO,
+        num_faces=1,
+    )
+)
+landmarker.close()
+"""
+
 
 @dataclass(frozen=True)
 class FacePose:
@@ -243,7 +268,7 @@ class MediaPipeFaceTracker:
 
     def track(self, frame_bgr: np.ndarray) -> "FacePose | None":
         width, height = _validate_bgr(frame_bgr)
-        if self._landmarker is None:  # pragma: no cover - closed tracker
+        if self._landmarker is None:
             return None
         small = self._downscaled(frame_bgr)
         rgb = self._to_rgb(small)
@@ -338,3 +363,167 @@ class MediaPipeFaceTracker:
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
+
+
+def face_tracking_is_safe(model: "os.PathLike[str] | str", *, force: bool = False) -> bool:
+    """Return ``True`` if building a FaceLandmarker in *this* process is safe.
+
+    MediaPipe's graph aborts the entire process on some builds — observed on
+    macOS with mediapipe 1.0.1, where the palm detector's
+    ``TensorsToDetectionsCalculator`` asks for a Metal service that is not
+    available.  That is a native ``LOG(FATAL)``, not an exception: no
+    ``try``/``except`` can catch it, and it would take the virtual camera down
+    mid-call.  So we find out in a subprocess we can afford to lose.
+
+    The result is cached, because the probe costs a Python interpreter start
+    plus a model load and the answer cannot change while we run.  Pass
+    ``force=True`` to re-run it anyway — the only way to re-probe within a
+    live process, e.g. after a transient failure (see below) that a retry
+    might resolve.
+
+    ``True`` means only that *construction* is safe: the child builds a
+    landmarker and closes it without ever calling ``detect_for_video``.  A
+    build whose graph aborts during inference rather than construction would
+    still pass this probe.
+    """
+    global _probe_result
+    if _probe_result is not None and not force:
+        return _probe_result
+
+    import subprocess  # noqa: PLC0415 - only needed for the probe
+    import sys  # noqa: PLC0415 - only needed for the probe
+
+    if not sys.executable:
+        logger.warning(
+            "Cannot probe mediapipe's face tracker: no sys.executable to spawn "
+            "(frozen/embedded build); assuming it is unsafe"
+        )
+        _probe_result = False
+        return _probe_result
+
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", _PROBE_SOURCE, str(model)],
+            capture_output=True,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        # Transient, not definitive: this says nothing about whether mediapipe
+        # itself is broken, only that the probe did not finish in time (e.g. a
+        # loaded machine).  Distinct wording from the crash case below so a
+        # user can tell "try again" from "this build is broken".
+        logger.warning(
+            "The mediapipe face tracker probe could not complete within %.0fs "
+            "(machine may be under load); assuming unsafe for now — face "
+            "tracking will report no face.  Call face_tracking_is_safe(..., "
+            "force=True) to re-probe",
+            _PROBE_TIMEOUT_S,
+        )
+        _probe_result = False
+        return _probe_result
+    except OSError as exc:
+        # Also transient/environmental (e.g. a temporarily unspawnable
+        # interpreter), not evidence that mediapipe itself crashes.
+        logger.warning(
+            "The mediapipe face tracker probe could not run (%s); assuming "
+            "unsafe for now — face tracking will report no face.  Call "
+            "face_tracking_is_safe(..., force=True) to re-probe",
+            exc,
+        )
+        _probe_result = False
+        return _probe_result
+
+    if completed.returncode != 0:
+        # Definitive: the child actually ran and did not exit cleanly — this
+        # is the real crash signal, not a "try again" situation.
+        logger.warning(
+            "mediapipe's face tracker crashes this Python build (exit %s); "
+            "face tracking will report no face",
+            completed.returncode,
+        )
+        _probe_result = False
+    else:
+        _probe_result = True
+    return _probe_result
+
+
+def available_face_backends(*, deep: bool = False) -> list[str]:
+    """Return the face backends that look usable *right now*, in ``auto`` order.
+
+    A cheap probe for ``--check``: asks :mod:`importlib` whether ``mediapipe``
+    exists and looks on disk for a model, without importing mediapipe (which
+    costs hundreds of milliseconds loading native libraries).  ``mediapipe`` is
+    listed only when both halves are present, because advertising a backend that
+    then fails to build is worse than not advertising it at all.
+
+    With ``deep=True``, also runs :func:`face_tracking_is_safe` (an
+    out-of-process subprocess probe) before listing ``"mediapipe"``.  That is
+    not cheap, so it stays opt-in: nothing on the hot path pays for a
+    subprocess, but ``--check`` can ask for the fuller answer.
+    """
+    import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+    found: list[str] = []
+    try:
+        installed = importlib.util.find_spec("mediapipe") is not None
+    except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+        installed = False
+    model = find_face_model() if installed else None
+    if installed and model is not None and (not deep or face_tracking_is_safe(model)):
+        found.append("mediapipe")
+    found.append("none")
+    return found
+
+
+def create_face_tracker(name: str = "auto") -> FaceTracker:
+    """Build a face tracker, **never raising**.
+
+    ``"auto"`` walks ``mediapipe -> none``.  An explicit backend is tried first
+    and, if it cannot be built (no mediapipe, no model, a native library that
+    fails to load, or a mediapipe build that :func:`face_tracking_is_safe`
+    has found to abort the process), the chain continues to the next one
+    rather than propagating — the pipeline must keep streaming whatever
+    happens here.
+    """
+    requested = str(name or "auto").strip().lower()
+    if requested not in {"auto", *FACE_BACKENDS}:
+        logger.warning("Unknown face backend %r; falling back to 'auto'", name)
+        requested = "auto"
+
+    if requested == "auto":
+        chain = list(FACE_BACKENDS)
+    else:
+        chain = list(FACE_BACKENDS[FACE_BACKENDS.index(requested) :])
+
+    def _build_mediapipe() -> FaceTracker:
+        model = find_face_model()
+        if model is None:
+            raise ImportError("no face landmarker model found")
+        if not face_tracking_is_safe(model):
+            raise ImportError(
+                "mediapipe's face tracker is not safe to build in this process"
+            )
+        return MediaPipeFaceTracker(model_path=model)
+
+    builders = {
+        "mediapipe": _build_mediapipe,
+        "none": lambda: NullFaceTracker(),
+    }
+
+    for backend in chain:
+        try:
+            tracker = builders[backend]()
+        except ImportError as exc:
+            logger.warning("Face backend %r unavailable (%s); trying the next one", backend, exc)
+            continue
+        except Exception as exc:  # noqa: BLE001 - a backend must never kill the app
+            logger.warning("Face backend %r failed to initialise (%s); trying the next one", backend, exc)
+            logger.debug("Face backend %r traceback", backend, exc_info=True)
+            continue
+        logger.info("Face backend: %s (requested %r)", tracker.name, requested)
+        return tracker
+
+    # Unreachable in practice: NullFaceTracker's constructor cannot fail.  Kept
+    # so the function honours its "never raises" contract even if that changes.
+    logger.error("All face backends failed; reporting no face")
+    return NullFaceTracker()
