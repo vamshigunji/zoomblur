@@ -11,7 +11,7 @@ pyvirtualcam>=0.12
 # Optional: best-quality person segmentation. If mediapipe is missing or fails
 # to import, ZoomBlur automatically falls back to the ONNX backend and then to
 # the built-in NullSegmenter, so the app still runs without it.
-mediapipe>=0.10
+mediapipe>=0.10,<1.0
 
 # Optional extra: ONNX Runtime segmentation backend. Install with
 #   pip install "zoomblur[onnx]"

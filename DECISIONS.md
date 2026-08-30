@@ -225,3 +225,25 @@ one-time move of the existing file.
 
 **Revisit when.** A mediapipe release fixes the native abort (at which point the probe becomes pure overhead and could go back to the cheap check), or a second native-crash-prone dependency shows up elsewhere in the pipeline, which would be the signal to generalize `mediapipe_hands_is_safe()`'s subprocess-probe pattern into something shared rather than hand-tracking-specific.
 
+
+---
+
+## D11 — mediapipe is pinned below 1.0, because 1.x cannot do hand tracking here
+
+**Decision.** `mediapipe>=0.10,<1.0` in both `pyproject.toml`'s `[mediapipe]` extra and `requirements.txt`, rather than the previous open-ended `mediapipe>=0.10`.
+
+**Context.** D10 describes the native abort: on mediapipe 1.0.1 the hand graph's palm detector kills the process outright, and the out-of-process probe exists to contain that. What D10 does not say is that the *packaging* was still steering people straight into it. `>=0.10` resolves to the newest release, so a fresh `./setup.sh` installed 1.0.1 and hand tracking silently degraded to "no dots" on every new machine - the probe faithfully catching a problem the dependency spec kept handing it.
+
+Verified directly, in a throwaway virtualenv so nothing working was risked:
+
+| | mediapipe 1.0.1 | mediapipe 0.10.35 |
+| --- | --- | --- |
+| `HandLandmarker` construction | aborts the process (`Check failed: service_`) | succeeds |
+| Hand inference (`detect_for_video`) | never reached | works, ~5.7 ms/frame |
+| `ImageSegmenter` (the background blur) | works | works |
+
+Measured in the real pipeline after pinning: the `track` stage costs 7.12 ms mean / 7.40 ms p95 at 1280x720, taking total processing to 13.84 ms against the 33 ms budget - comfortably inside it, and squarely in the 5-15 ms the design predicted.
+
+**Consequence.** Fingertip tracking works out of the box instead of being available-but-inert. Background blur is unaffected; 0.10.x additionally still ships the legacy `solutions.selfie_segmentation` graph with its own bundled model, so segmentation degrades *less* badly there than on 1.x when no `.tflite` has been downloaded. The cost is that this project no longer tracks the newest mediapipe.
+
+**Revisit when.** A 1.x release fixes the hand-graph abort. Test it the cheap way first - a throwaway virtualenv plus a subprocess that constructs a `HandLandmarker` and runs one `detect_for_video` - because construction succeeding does not prove inference does, which is exactly the limit `mediapipe_hands_is_safe()`'s docstring calls out. When it passes, lift the ceiling and the probe can go back to being cheap.
