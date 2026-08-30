@@ -31,6 +31,9 @@ __all__ = [
     "PANEL_COLOR",
     "load_mask_rgba",
     "PLACEHOLDER_MASK_SIZE",
+    "draw_face_mask",
+    "MASK_WIDTH_RATIO",
+    "MASK_FORWARD_OFFSET",
 ]
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,14 @@ TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
 
 #: Size of the drawn placeholder mask, in pixels.
 PLACEHOLDER_MASK_SIZE: Final[tuple[int, int]] = (400, 160)
+
+#: Mask width as a multiple of the canonical eye-corner span (86.6mm).
+#: Larger covers more of the face; too large and it detaches at the edges.
+MASK_WIDTH_RATIO: Final[float] = 1.35
+
+#: Millimetres to push the mask plane out along the face normal, so it sits
+#: on the face rather than inside it. Too small and the nose pokes through.
+MASK_FORWARD_OFFSET: Final[float] = 12.0
 
 _mask_cache: dict[str | None, np.ndarray] = {}
 
@@ -254,4 +265,87 @@ def draw_fingertips(
             colour = TIP_COLORS[finger % len(TIP_COLORS)]
             cv2.circle(canvas, centre, dot + 1, (0, 0, 0), -1, cv2.LINE_AA)
             cv2.circle(canvas, centre, dot, colour, -1, cv2.LINE_AA)
+    return canvas
+
+
+def draw_face_mask(
+    canvas: np.ndarray,
+    pose: "FacePose | None",
+    mask_rgba: np.ndarray,
+    *,
+    mirrored: bool = False,
+) -> np.ndarray:
+    """Warp ``mask_rgba`` onto the face described by ``pose``.
+
+    The mask's four corners are treated as a plane in canonical face space,
+    projected through the pose, and the image is perspective-warped onto the
+    resulting quadrilateral -- so turning the head foreshortens the far edge
+    rather than sliding a flat sticker sideways.
+
+    Parameters
+    ----------
+    canvas:
+        An HxWx3 BGR image, mutated in place.
+    pose:
+        The tracked face, or ``None`` when there is no face to draw on --
+        drawing nothing is the correct answer, not an error.
+    mask_rgba:
+        An HxWx4 BGRA image, e.g. from :func:`load_mask_rgba`. Its alpha
+        channel is honoured, so transparent regions (eye holes) leave the
+        canvas showing through.
+    mirrored:
+        Pass ``True`` when ``canvas`` has already been horizontally flipped,
+        matching :func:`draw_fingertips`'s convention. Flipping the
+        projected quad's x also reverses its winding order, which mirrors
+        the mask's own artwork left-to-right -- the correct result for a
+        mirrored preview, where a mirrored face should wear a mirrored mask.
+    """
+    if pose is None:
+        return canvas
+    from zoomblur.faces import _MODEL_POINTS, _camera_matrix  # noqa: PLC0415 - avoids a circular import
+
+    height, width = canvas.shape[:2]
+    eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])  # outer eye corners, 33 -> 263
+    half_w = eye_span * MASK_WIDTH_RATIO / 2.0
+    mask_h, mask_w = mask_rgba.shape[:2]
+    half_h = half_w * (mask_h / mask_w)
+    cy = float(_MODEL_POINTS[2][1])  # eye height
+    cz = float(_MODEL_POINTS[2][2]) + MASK_FORWARD_OFFSET
+
+    # Corners in face-plane order matching ``src`` below: TL, TR, BR, BL.
+    corners_3d = np.array(
+        [
+            (-half_w, cy + half_h, cz),
+            (half_w, cy + half_h, cz),
+            (half_w, cy - half_h, cz),
+            (-half_w, cy - half_h, cz),
+        ],
+        dtype=np.float64,
+    )
+    projected, _ = cv2.projectPoints(
+        corners_3d,
+        np.array(pose.rotation, dtype=np.float64),
+        np.array(pose.translation, dtype=np.float64),
+        _camera_matrix(width, height),
+        np.zeros((4, 1), dtype=np.float64),
+    )
+    quad = projected.reshape(-1, 2).astype(np.float32)
+    if mirrored:
+        quad[:, 0] = (width - 1) - quad[:, 0]
+    if not np.isfinite(quad).all():
+        # A degenerate pose (e.g. behind the camera) projects to inf/nan --
+        # draw nothing rather than handing OpenCV garbage coordinates.
+        return canvas
+
+    src = np.array(
+        [[0, 0], [mask_w - 1, 0], [mask_w - 1, mask_h - 1], [0, mask_h - 1]],
+        dtype=np.float32,
+    )
+    transform = cv2.getPerspectiveTransform(src, quad)
+    warped = cv2.warpPerspective(
+        mask_rgba, transform, (width, height),
+        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0),
+    )
+    alpha = warped[:, :, 3:4].astype(np.float32) / 255.0
+    canvas[:] = (warped[:, :, :3] * alpha + canvas * (1.0 - alpha)).astype(np.uint8)
     return canvas

@@ -361,3 +361,107 @@ def test_loading_is_cached_by_path(tmp_path) -> None:
     first = load_mask_rgba(None)
     second = load_mask_rgba(None)
     assert first is second, "the hot path must not re-decode every frame"
+
+
+# ---------------------------------------------------------------------------
+# projecting and warping the mask onto the face
+# ---------------------------------------------------------------------------
+
+
+def _front_pose():
+    from zoomblur.faces import FacePose
+
+    return FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6, score=1.0)
+
+
+def _yawed_pose():
+    from zoomblur.faces import FacePose
+
+    return FacePose(rotation=(0.0, 0.6, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6, score=1.0)
+
+
+def test_the_mask_is_drawn_onto_the_canvas() -> None:
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None))
+    assert (canvas != 90).any(), "nothing was drawn"
+
+
+def test_the_mask_follows_head_rotation() -> None:
+    """The whole point of the 3D path: a yawed head must not produce the same
+    pixels as a front-facing one. A flat sticker would pass every other test
+    in this file."""
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    mask = load_mask_rgba(None)
+    front = _grey(640, 480)
+    draw_face_mask(front, _front_pose(), mask)
+    yawed = _grey(640, 480)
+    draw_face_mask(yawed, _yawed_pose(), mask)
+    assert not np.array_equal(front, yawed), "the mask ignored head rotation"
+
+
+def test_a_none_pose_draws_nothing() -> None:
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    before = canvas.copy()
+    draw_face_mask(canvas, None, load_mask_rgba(None))
+    assert np.array_equal(canvas, before)
+
+
+def test_transparent_regions_leave_the_canvas_alone() -> None:
+    """Alpha must be honoured -- an opaque paste would black out the eyes."""
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None))
+    assert (canvas == 90).any(), "the whole canvas was overpainted"
+
+
+def test_the_mask_respects_mirroring() -> None:
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    mask = load_mask_rgba(None)
+    plain = _grey(640, 480)
+    draw_face_mask(plain, _yawed_pose(), mask)
+    mirrored = _grey(640, 480)
+    draw_face_mask(mirrored, _yawed_pose(), mask, mirrored=True)
+    assert not np.array_equal(plain, mirrored), "the mirrored flag was ignored"
+
+
+def test_the_mirrored_mask_lands_on_the_opposite_side_of_the_midline() -> None:
+    """``test_the_mask_respects_mirroring`` only proves the flag is *read* --
+    a mirror applied to the wrong axis would still change some pixel
+    somewhere and pass it. Pin the actual geometry: a pose translated well
+    off-centre must draw the mask on one side of the frame, and mirroring it
+    must move the drawn pixels' centroid to the other side of the midline.
+    """
+    from zoomblur.faces import FacePose
+    from zoomblur.overlay import draw_face_mask, load_mask_rgba
+
+    mask = load_mask_rgba(None)
+    # Translated 200mm off-centre (well past the mask's own ~120mm half-width)
+    # so the whole mask sits clearly to one side of the frame.
+    offset_pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(200.0, 0.0, 600.0),
+                            anchors=((0.0, 0.0),) * 6, score=1.0)
+    width, height = 640, 480
+
+    def _centroid_x(mirrored: bool) -> float:
+        canvas = _grey(width, height)
+        before = canvas.copy()
+        draw_face_mask(canvas, offset_pose, mask, mirrored=mirrored)
+        changed_columns = np.argwhere(np.any(canvas != before, axis=2))[:, 1]
+        assert changed_columns.size, "nothing was drawn"
+        return float(changed_columns.mean())
+
+    midline = width / 2.0
+    plain_x = _centroid_x(mirrored=False)
+    mirrored_x = _centroid_x(mirrored=True)
+    assert (plain_x - midline) * (mirrored_x - midline) < 0, (
+        f"mirroring did not move the mask across the midline "
+        f"(plain centroid {plain_x}, mirrored centroid {mirrored_x}, midline {midline})"
+    )
