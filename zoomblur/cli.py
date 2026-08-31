@@ -244,6 +244,18 @@ def build_parser() -> argparse.ArgumentParser:
             "placeholder"
         ),
     )
+    effect.add_argument(
+        "--face-mask-scale",
+        dest="face_mask_scale",
+        type=float,
+        default=None,
+        metavar="N",
+        help=(
+            "how wide the mask sits across the face, as a multiple of your "
+            "eye-corner span (default 1.35). The right value depends on the "
+            "artwork: a small domino wants ~1.35, a full cowl ~2.1"
+        ),
+    )
 
     output = parser.add_argument_group("output")
     output.add_argument(
@@ -334,6 +346,8 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["face_mask"] = args.face_mask
     if args.face_mask_image is not None:
         overrides["face_mask_path"] = args.face_mask_image
+    if args.face_mask_scale is not None:
+        overrides["face_mask_scale"] = args.face_mask_scale
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()

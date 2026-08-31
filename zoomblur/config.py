@@ -139,6 +139,7 @@ class Settings:
     # -- face mask overlay (see docs/superpowers/sdd) --------------------
     face_mask: bool = False
     face_mask_path: str = ""
+    face_mask_scale: float = 1.35
 
     # -- validation -----------------------------------------------------
     def clamped(self) -> "Settings":
@@ -193,6 +194,9 @@ class Settings:
             ),
             face_mask=_to_bool(self.face_mask, defaults["face_mask"]),
             face_mask_path=str(self.face_mask_path),
+            face_mask_scale=_clamp_float(
+                self.face_mask_scale, 0.2, 6.0, defaults["face_mask_scale"]
+            ),
         )
 
     # -- serialisation --------------------------------------------------

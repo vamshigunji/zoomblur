@@ -302,6 +302,7 @@ def draw_face_mask(
     *,
     quad: "np.ndarray | None" = None,
     mirrored: bool = False,
+    scale: float = MASK_WIDTH_RATIO,
 ) -> np.ndarray:
     """Warp ``mask_rgba`` onto the face described by ``pose``.
 
@@ -343,7 +344,7 @@ def draw_face_mask(
 
     height, width = canvas.shape[:2]
     eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])  # outer eye corners, 33 -> 263
-    half_w = eye_span * MASK_WIDTH_RATIO / 2.0
+    half_w = eye_span * float(scale) / 2.0
     mask_h, mask_w = mask_rgba.shape[:2]
     half_h = half_w * (mask_h / mask_w)
     cy = float(_MODEL_POINTS[2][1])  # eye height

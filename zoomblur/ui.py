@@ -394,6 +394,7 @@ class PreviewWindow:
                 overlay.load_mask_rgba(settings.face_mask_path or None),
                 quad=window,
                 mirrored=bool(settings.mirror_preview),
+                scale=float(settings.face_mask_scale),
             )
         except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
             logger.debug("Face mask overlay failed", exc_info=True)

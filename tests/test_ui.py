@@ -168,7 +168,7 @@ def test_compose_draws_the_face_mask_with_the_mirror_flag() -> None:
 
     seen: dict = {}
 
-    def _spy(canvas, tracked_pose, mask_rgba, *, quad=None, mirrored=False):
+    def _spy(canvas, tracked_pose, mask_rgba, *, quad=None, mirrored=False, **_kw):
         seen["pose"] = tracked_pose
         seen["mirrored"] = mirrored
         return canvas
@@ -241,7 +241,7 @@ def test_compose_passes_the_hand_window_to_the_face_mask() -> None:
     )
     seen: dict = {}
 
-    def _spy(canvas, pose, mask_rgba, *, quad=None, mirrored=False):
+    def _spy(canvas, pose, mask_rgba, *, quad=None, mirrored=False, **_kw):
         seen["quad"] = quad
         return canvas
 
