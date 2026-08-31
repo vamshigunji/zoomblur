@@ -100,6 +100,15 @@ def load_mask_rgba(path: "str | None") -> np.ndarray:
         elif image.ndim != 3 or image.shape[2] != 4:
             logger.warning("Mask image %s is not BGR or BGRA; using the built-in mask", key)
             image = None
+        elif image.dtype != np.uint8:
+            # A 16-bit (or other non-uint8) PNG passes the ndim/channel checks
+            # above but turns the alpha divide-by-255 below into noise --
+            # e.g. a uint16 alpha of ~40000 composites as warped*157 +
+            # roi*(-156) instead of a clean 0..1 blend.
+            logger.warning(
+                "Mask image %s is %s, not 8-bit; using the built-in mask", key, image.dtype
+            )
+            image = None
     if image is None:
         image = _placeholder_mask()
     _mask_cache[key] = image
@@ -313,6 +322,12 @@ def draw_face_mask(
     """
     if pose is None:
         return canvas
+    # No window, no augmentation: the mask exists only inside the frame the
+    # hands make. This is the feature, not an optimisation -- checked first
+    # so the common "hands not up" case skips the projection work below
+    # entirely rather than computing it and throwing it away.
+    if quad is None:
+        return canvas
     # Deferred to match this module's existing convention for sibling imports
     # (see load_mask_rgba / faces.find_face_model), not to break an import
     # cycle -- faces.py does not import overlay.py.
@@ -357,12 +372,6 @@ def draw_face_mask(
     )
     transform = cv2.getPerspectiveTransform(src, face_quad)
 
-    # No window, no augmentation: the mask exists only inside the frame the
-    # hands make. This is the feature, not an optimisation -- though it is
-    # also what keeps the cost down, because everything below works inside
-    # the window's bounding box rather than across the whole frame.
-    if quad is None:
-        return canvas
     x0 = max(0, int(quad[:, 0].min()))
     x1 = min(width, int(quad[:, 0].max()) + 1)
     y0 = max(0, int(quad[:, 1].min()))

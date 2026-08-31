@@ -45,6 +45,33 @@ def test_model_points_are_a_plausible_face() -> None:
     assert eye_l[1] > mouth_l[1] > chin[1], "eyes above mouth above chin"
 
 
+def test_anchor_landmarks_pair_with_the_correct_model_point() -> None:
+    """Pins the *correspondence*, not just the shapes.
+
+    ``test_solvepnp_recovers_a_known_pose`` synthesises its 2D landmarks by
+    projecting ``_MODEL_POINTS`` positionally through ``_ANCHOR_LANDMARKS``,
+    so the same (possibly wrong) ordering is used to build the test's input
+    and to read the production code's output -- a transposition of the two
+    arrays against each other is invisible to it; the round trip closes
+    either way.
+
+    This test instead ties each anchor to its *known MediaPipe semantics*:
+    landmark 33 is the outer corner of the LEFT eye and 263 the RIGHT eye's;
+    61 is the LEFT corner of the mouth and 291 the RIGHT. Whichever row of
+    ``_MODEL_POINTS`` lines up with each landmark index must carry the
+    matching sign of x -- independent of how ``_ANCHOR_LANDMARKS`` is
+    ordered, so a swap of two rows (the most likely transcription slip) is
+    caught here even though it fools the round-trip test.
+    """
+    left_eye = _MODEL_POINTS[_ANCHOR_LANDMARKS.index(33)]
+    right_eye = _MODEL_POINTS[_ANCHOR_LANDMARKS.index(263)]
+    left_mouth = _MODEL_POINTS[_ANCHOR_LANDMARKS.index(61)]
+    right_mouth = _MODEL_POINTS[_ANCHOR_LANDMARKS.index(291)]
+
+    assert left_eye[0] < 0 < right_eye[0], "landmark 33/263 model points are swapped"
+    assert left_mouth[0] < 0 < right_mouth[0], "landmark 61/291 model points are swapped"
+
+
 def test_null_tracker_reports_no_face() -> None:
     """A missing model must look like 'no face', never like a fake one."""
     with NullFaceTracker() as tracker:

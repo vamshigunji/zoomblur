@@ -745,6 +745,73 @@ def test_face_mask_image_flag_sets_the_path() -> None:
     assert settings.face_mask_path == "/tmp/mine.png"
 
 
+def test_face_mask_without_hand_tracking_warns(
+    capsys: pytest.CaptureFixture[str], fake_camera: list[Any], tmp_path: pathlib.Path
+) -> None:
+    """The mask renders only inside the window two hands frame (see
+    zoomblur.ui.PreviewWindow._draw_face_mask), so --face-mask alone -
+    without --track-hands - draws nothing and gives no other sign anything
+    is wrong. A first-run trap without a warning."""
+    import zoomblur.pipeline as pipeline_module
+
+    original_run = pipeline_module.Pipeline.run
+
+    def short_run(self: Any, max_frames: int | None = None) -> Any:
+        return original_run(self, max_frames=1)
+
+    pipeline_module.Pipeline.run = short_run  # type: ignore[method-assign]
+    try:
+        code = main(
+            [
+                "--dry-run",
+                "--no-preview",
+                "--face-mask",
+                "--backend",
+                "none",
+                "--config",
+                str(tmp_path / "config.json"),
+            ]
+        )
+    finally:
+        pipeline_module.Pipeline.run = original_run  # type: ignore[method-assign]
+
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "--track-hands" in err
+
+
+def test_face_mask_with_hand_tracking_does_not_warn(
+    capsys: pytest.CaptureFixture[str], fake_camera: list[Any], tmp_path: pathlib.Path
+) -> None:
+    import zoomblur.pipeline as pipeline_module
+
+    original_run = pipeline_module.Pipeline.run
+
+    def short_run(self: Any, max_frames: int | None = None) -> Any:
+        return original_run(self, max_frames=1)
+
+    pipeline_module.Pipeline.run = short_run  # type: ignore[method-assign]
+    try:
+        code = main(
+            [
+                "--dry-run",
+                "--no-preview",
+                "--face-mask",
+                "--track-hands",
+                "--backend",
+                "none",
+                "--config",
+                str(tmp_path / "config.json"),
+            ]
+        )
+    finally:
+        pipeline_module.Pipeline.run = original_run  # type: ignore[method-assign]
+
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "--track-hands" not in err
+
+
 def test_check_reports_face_mask(capsys, tmp_path, monkeypatch) -> None:
     from zoomblur.cli import _cmd_check
 

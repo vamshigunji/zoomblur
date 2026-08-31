@@ -787,6 +787,13 @@ def _cmd_run(
     """Stream the blurred camera until the user quits, then save settings."""
     from zoomblur.pipeline import Pipeline
 
+    if settings.face_mask and not settings.hand_tracking:
+        _err(
+            f"{PROG}: warning: --face-mask needs --track-hands too - the mask "
+            "renders only inside the window your hands frame, so with hand "
+            "tracking off nothing will be drawn"
+        )
+
     sink_label = "null sink (--dry-run)" if dry_run else "virtual camera"
     preview: list[Any] = []
 

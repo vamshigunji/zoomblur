@@ -325,6 +325,24 @@ def test_an_unreadable_file_falls_back_to_the_placeholder(tmp_path) -> None:
     assert load_mask_rgba(str(junk)).shape[2] == 4
 
 
+def test_a_16_bit_png_falls_back_to_the_placeholder(tmp_path, caplog) -> None:
+    """A uint16 image passes the ndim/channel checks but turns the alpha
+    divide-by-255 into noise (~157 instead of 0..1) -- dtype must be checked
+    too, not just shape."""
+    import logging
+
+    import cv2
+
+    from zoomblur.overlay import load_mask_rgba
+
+    path = tmp_path / "mask16.png"
+    cv2.imwrite(str(path), np.full((20, 40, 4), 40000, dtype=np.uint16))
+    with caplog.at_level(logging.WARNING, logger="zoomblur.overlay"):
+        mask = load_mask_rgba(str(path))
+    assert mask.dtype == np.uint8
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
 def test_loading_is_cached_by_path(tmp_path) -> None:
     from zoomblur.overlay import load_mask_rgba
 

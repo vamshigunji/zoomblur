@@ -189,8 +189,23 @@ def test_compose_draws_the_face_mask_with_the_mirror_flag() -> None:
 
 
 def test_compose_skips_the_face_mask_when_disabled() -> None:
+    """A real pose plus a real two-hand window, so the guard being removed
+    would genuinely paint the canvas -- not silently no-op because the stub
+    pose can't be projected or there is no window to clip into."""
+    from zoomblur.faces import FacePose
+    from zoomblur.hands import Fingertips
+
+    pose = FacePose(
+        rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0), anchors=((0.0, 0.0),) * 6
+    )
+    two_hands = (
+        Fingertips(tips=((0.2, 0.2), (0.2, 0.8))),
+        Fingertips(tips=((0.8, 0.2), (0.8, 0.8))),
+    )
     pipeline = _StubPipeline(
-        Settings(face_mask=False, mirror_preview=False).clamped(), face_pose=object()
+        Settings(face_mask=False, hand_tracking=False, mirror_preview=False).clamped(),
+        fingertips=two_hands,
+        face_pose=pose,
     )
     window = PreviewWindow(pipeline)
     window.show_hud = False
