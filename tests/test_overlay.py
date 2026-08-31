@@ -562,3 +562,56 @@ def test_an_unusable_fingertip_suppresses_the_window() -> None:
 
     hands = (_hand((float("nan"), 0.15), (0.05, 0.85)), _hand((0.45, 0.15), (0.45, 0.85)))
     assert hand_quad(hands, 640, 480) is None
+
+
+# --------------------------------------------------------------------------- #
+# the portal: a scene behind you, inside the window only
+# --------------------------------------------------------------------------- #
+def test_the_scene_fills_the_window_where_you_are_not() -> None:
+    from zoomblur.overlay import draw_portal
+
+    canvas = _grey(200, 200)                       # 90 everywhere
+    scene = np.full((200, 200, 3), 10, np.uint8)   # dark scene
+    person = np.zeros((200, 200), np.float32)      # nobody
+    quad = np.array([[50, 50], [149, 50], [149, 149], [50, 149]], np.int32)
+
+    draw_portal(canvas, quad, scene, person)
+    assert canvas[100, 100][0] < 40, "scene did not fill the window"
+
+
+def test_you_are_composited_over_the_scene() -> None:
+    from zoomblur.overlay import draw_portal
+
+    canvas = _grey(200, 200)
+    scene = np.full((200, 200, 3), 10, np.uint8)
+    person = np.zeros((200, 200), np.float32)
+    person[90:110, 90:110] = 1.0                   # you, a square
+    quad = np.array([[50, 50], [149, 50], [149, 149], [50, 149]], np.int32)
+
+    draw_portal(canvas, quad, scene, person)
+    assert canvas[100, 100][0] == 90, "you were replaced by the scene"
+    assert canvas[60, 60][0] < 40, "scene missing beside you"
+
+
+def test_nothing_outside_the_window_changes() -> None:
+    """The rule: only with the finger frame does the background show up."""
+    from zoomblur.overlay import draw_portal
+
+    canvas = _grey(200, 200)
+    before = canvas.copy()
+    scene = np.full((200, 200, 3), 10, np.uint8)
+    quad = np.array([[50, 50], [149, 50], [149, 149], [50, 149]], np.int32)
+
+    draw_portal(canvas, quad, scene, np.zeros((200, 200), np.float32))
+    assert np.array_equal(canvas[:40, :], before[:40, :]), "painted above the window"
+    assert np.array_equal(canvas[:, :40], before[:, :40]), "painted left of the window"
+
+
+def test_no_window_means_no_scene() -> None:
+    from zoomblur.overlay import draw_portal
+
+    canvas = _grey(200, 200)
+    before = canvas.copy()
+    draw_portal(canvas, None, np.zeros((200, 200, 3), np.uint8),
+                np.zeros((200, 200), np.float32))
+    assert np.array_equal(canvas, before)

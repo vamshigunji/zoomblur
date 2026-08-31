@@ -37,6 +37,7 @@ __all__ = [
     "draw_fingertips",
     "TIP_COLORS",
     "hand_quad",
+    "draw_portal",
     "load_mask_rgba",
     "PLACEHOLDER_MASK_SIZE",
     "draw_face_mask",
@@ -292,6 +293,54 @@ def draw_fingertips(
             colour = TIP_COLORS[finger % len(TIP_COLORS)]
             cv2.circle(canvas, centre, dot + 1, (0, 0, 0), -1, cv2.LINE_AA)
             cv2.circle(canvas, centre, dot, colour, -1, cv2.LINE_AA)
+    return canvas
+
+
+def draw_portal(
+    canvas: np.ndarray,
+    quad: "np.ndarray | None",
+    scene_bgr: np.ndarray,
+    person_mask: np.ndarray,
+    *,
+    mirrored: bool = False,
+) -> np.ndarray:
+    """Show ``scene_bgr`` behind the person, inside ``quad`` only.
+
+    ``person_mask`` is the segmenter's alpha, 1 where the person is.  Inside
+    the window the scene replaces the background and the person stays; outside
+    it nothing changes at all -- no window, no scene, which is the whole rule.
+
+    Work happens inside the window's bounding box, so the cost tracks the
+    window's size rather than the frame's.
+    """
+    if quad is None:
+        return canvas
+    height, width = canvas.shape[:2]
+    x0 = max(0, int(quad[:, 0].min()))
+    x1 = min(width, int(quad[:, 0].max()) + 1)
+    y0 = max(0, int(quad[:, 1].min()))
+    y1 = min(height, int(quad[:, 1].max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return canvas
+
+    roi = canvas[y0:y1, x0:x1]
+    roi_h, roi_w = roi.shape[:2]
+
+    scene = cv2.resize(scene_bgr, (roi_w, roi_h), interpolation=cv2.INTER_AREA)
+    if mirrored:
+        scene = scene[:, ::-1]
+
+    person = person_mask[y0:y1, x0:x1]
+    if person.ndim == 2:
+        person = person[:, :, None]
+
+    window = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    cv2.fillPoly(window, [quad - np.array([x0, y0], dtype=np.int32)], 255)
+    inside = (window > 0)[:, :, None].astype(np.float32)
+
+    # scene behind, person in front, and the whole thing only inside the window
+    portal = scene * (1.0 - person) + roi * person
+    roi[:] = (portal * inside + roi * (1.0 - inside)).astype(np.uint8)
     return canvas
 
 

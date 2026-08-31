@@ -245,6 +245,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     effect.add_argument(
+        "--portal-scene",
+        dest="portal_scene",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "image to show behind you inside the hand-framed window. Needs "
+            "--track-hands: with no window there is no portal"
+        ),
+    )
+    effect.add_argument(
         "--face-mask-scale",
         dest="face_mask_scale",
         type=float,
@@ -346,6 +357,8 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["face_mask"] = args.face_mask
     if args.face_mask_image is not None:
         overrides["face_mask_path"] = args.face_mask_image
+    if args.portal_scene is not None:
+        overrides["portal_scene"] = args.portal_scene
     if args.face_mask_scale is not None:
         overrides["face_mask_scale"] = args.face_mask_scale
     if overrides:

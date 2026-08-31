@@ -279,6 +279,7 @@ class Pipeline:
         #: an immutable tuple replaced by a single assignment, so a reader always
         #: sees one complete frame's worth of points.
         self._fingertips: tuple[Any, ...] = ()
+        self._person_mask: Any = None
         #: Throttle for tracker-failure logging.  Deliberately separate from
         #: _last_failure_log: tracker faults must not touch the frame-failure
         #: counter (see _track_quietly).
@@ -368,6 +369,15 @@ class Pipeline:
     def hand_tracker(self) -> Any | None:
         """The hand tracker, once :meth:`start` has resolved it (or ``None``)."""
         return self._hand_tracker
+
+    @property
+    def person_mask(self) -> Any:
+        """The segmenter's alpha for the most recent frame, or ``None``.
+
+        Published like :attr:`fingertips` and :attr:`face_pose` -- a plain
+        property, so ``on_frame``'s two-argument signature stays as it is.
+        """
+        return self._person_mask
 
     @property
     def fingertips(self) -> tuple[Any, ...]:
@@ -714,11 +724,13 @@ class Pipeline:
         blur_wanted = bool(settings.blur_enabled) and settings.blur_strength > 0
         mask: np.ndarray | None = None
         t_segment = t_capture
-        if blur_wanted and segmenter is not None:
+        # The portal needs the person mask even with blur off.
+        if (blur_wanted or settings.portal_scene) and segmenter is not None:
             raw = self._raw_mask(segmenter, frame, post is not None)
             height, width = frame.shape[:2]
             mask = post.process(raw, (width, height)) if post is not None else raw
             t_segment = time.perf_counter()
+        self._person_mask = mask
 
         # Tracking reads the sharp captured frame and never writes to it, which
         # is what keeps the outgoing feed clean by construction.  It is

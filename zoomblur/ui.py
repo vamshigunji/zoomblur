@@ -341,8 +341,10 @@ class PreviewWindow:
     def _compose(self, frame_bgr: np.ndarray, timings: "StageTimings | None") -> np.ndarray:
         canvas = self._canvas(frame_bgr)
         settings = self._settings()
-        # The mask goes down first so the window's border -- the fingertip
-        # dots and the spans between them -- stays crisp on top of it.
+        # Portal first (scene behind you), then the mask, then the border --
+        # each clipped to the same window the fingers frame.
+        if settings.portal_scene:
+            self._draw_portal(canvas, settings)
         if settings.face_mask:
             self._draw_face_mask(canvas, settings)
         if settings.hand_tracking:
@@ -367,6 +369,35 @@ class PreviewWindow:
             )
         except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
             logger.debug("Fingertip overlay failed", exc_info=True)
+
+    def _draw_portal(self, canvas: np.ndarray, settings: Settings) -> None:
+        """Put the scene behind you, inside the hand-framed window only.
+
+        Needs both a window and the segmenter's mask; without either there is
+        nothing to composite and nothing is drawn.
+        """
+        from zoomblur import overlay  # noqa: PLC0415 - matches the sibling draws
+
+        try:
+            person = getattr(self.pipeline, "person_mask", None)
+            if person is None:
+                return
+            height, width = canvas.shape[:2]
+            window = overlay.hand_quad(
+                getattr(self.pipeline, "fingertips", ()),
+                width,
+                height,
+                mirrored=bool(settings.mirror_preview),
+            )
+            if window is None:
+                return
+            scene = overlay.load_mask_rgba(settings.portal_scene)[:, :, :3]
+            overlay.draw_portal(
+                canvas, window, scene, person,
+                mirrored=bool(settings.mirror_preview),
+            )
+        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
+            logger.debug("Portal overlay failed", exc_info=True)
 
     def _draw_face_mask(self, canvas: np.ndarray, settings: Settings) -> None:
         """Warp the mask onto the tracked face; never let a drawing bug kill the loop.
