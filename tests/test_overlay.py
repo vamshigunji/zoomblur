@@ -886,21 +886,30 @@ def _canonical_mesh_pose(width, height, rotation=(0.0, 0.0, 0.0), depth=600.0):
     """A pose whose tracked mesh is *exactly* the canonical face, projected.
 
     With the real face equal to the model, the warp has nothing to deform, so
-    the 3D path must reproduce the flat one.  Any drift between the two is
-    then a bug in the warp rather than a real difference between faces.
+    the 3D path must reproduce the flat one, and any drift is a bug in the warp
+    rather than a real difference between faces.
+
+    ``rotation`` is applied *on top of* an upright base.  The model has +y up
+    and image space has +y down, so a bare ``rvec=0`` renders the face upside
+    down -- which silently inverts triangle winding and calibrated the
+    back-face cull backwards once already.  Real solved poses sit near this
+    base (measured: about (2.6, -0.2, 1.3) for a turned head).
     """
     import cv2
 
     from zoomblur.faces import FacePose, _camera_matrix, canonical_face_mesh
 
     verts = canonical_face_mesh()[0]
-    rvec = np.array(rotation, dtype=np.float64)
+    upright = cv2.Rodrigues(np.array([np.pi, 0.0, 0.0]))[0]
+    rvec = cv2.Rodrigues(
+        cv2.Rodrigues(np.array(rotation, dtype=np.float64))[0] @ upright
+    )[0].reshape(3)
     tvec = np.array([0.0, 0.0, depth], dtype=np.float64)
     projected = cv2.projectPoints(
         verts, rvec, tvec, _camera_matrix(width, height), np.zeros((4, 1))
     )[0].reshape(-1, 2).astype(np.float32)
     return FacePose(
-        rotation=tuple(rotation), translation=(0.0, 0.0, depth),
+        rotation=tuple(float(v) for v in rvec), translation=(0.0, 0.0, depth),
         anchors=((0.0, 0.0),) * 6, mesh=projected,
     )
 
@@ -1054,4 +1063,37 @@ def test_triangles_facing_away_are_culled() -> None:
     assert not np.array_equal(kept, kept_mirrored), (
         "mirroring must flip which winding counts as front-facing, or the "
         "mask culls exactly the triangles it should keep in a mirrored preview"
+    )
+
+
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_the_face_of_the_mask_survives_culling(mirrored) -> None:
+    """The cull must keep the near side, not delete it.
+
+    This is the failure the extent tests cannot see: with the sign inverted,
+    every face-mesh triangle is culled and only the skirt draws -- the cowl
+    renders as a rim around a bare face, correct in size and position, with
+    nothing in the middle.  It showed up only in the mirrored preview, because
+    mirroring reverses the winding a second time.
+    """
+    from zoomblur.overlay import draw_face_mask_3d
+
+    width, height = 640, 480
+    pose = _canonical_mesh_pose(width, height)
+    canvas = _grey(width, height)
+    before = canvas.copy()
+    draw_face_mask_3d(canvas, pose, _eyed_mask(), quad=_full_window(width, height),
+                      mirrored=mirrored)
+
+    # The middle of the face, well inside the mesh's silhouette.
+    eyes = _projected_eyes(width, height, pose)
+    mid = (eyes[0] + eyes[1]) / 2.0
+    if mirrored:
+        mid[0] = (width - 1) - mid[0]
+    x, y = int(round(mid[0])), int(round(mid[1]))
+    patch = np.any(canvas[y - 12:y + 12, x - 12:x + 12]
+                   != before[y - 12:y + 12, x - 12:x + 12], axis=2)
+    assert patch.mean() > 0.5, (
+        f"mirrored={mirrored}: the middle of the face is bare -- the cull is "
+        f"keeping the far side and discarding the near one"
     )

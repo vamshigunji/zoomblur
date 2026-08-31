@@ -559,20 +559,25 @@ def _skirt_ring(x_left: float, y_top: float, plane_w: float, plane_h: float) -> 
 
 def front_facing(points: np.ndarray, triangles: np.ndarray, *,
                  mirrored: bool = False) -> np.ndarray:
-    """The subset of ``triangles`` facing the camera once projected.
+    """The subset of ``triangles`` facing the camera, in image coordinates.
 
     Turn your head and the far side of the mesh wraps into view; its triangles
     project onto the near side and, drawn in index order, paint over it -- a
     solid slab with a seam down the middle.  A triangle facing away has its
-    projected winding reversed, which is the whole test.  Mirroring flips every
-    winding, so the expected sign flips with it.
+    projected winding reversed, which is the whole test.
+
+    Front-facing is **negative** signed area.  The canonical mesh's triangles
+    wind so their normals point out of the face, and image coordinates run +y
+    *down*, which reverses the apparent winding of an outward-facing triangle.
+    Mirroring the canvas reverses it once more, so the expected sign flips
+    with it.
     """
     corners = points[triangles]
     winding = (
         (corners[:, 1, 0] - corners[:, 0, 0]) * (corners[:, 2, 1] - corners[:, 0, 1])
         - (corners[:, 2, 0] - corners[:, 0, 0]) * (corners[:, 1, 1] - corners[:, 0, 1])
     )
-    return triangles[winding < 0 if mirrored else winding > 0]
+    return triangles[winding > 0 if mirrored else winding < 0]
 
 
 def draw_face_mask_3d(
