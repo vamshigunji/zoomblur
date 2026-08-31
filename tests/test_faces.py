@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import dataclasses
 
+from typing import Final
+
 import numpy as np
 import pytest
 
@@ -510,3 +512,140 @@ def test_available_face_backends_default_does_not_probe(monkeypatch, tmp_path) -
 
     monkeypatch.setattr(faces_module, "face_tracking_is_safe", _must_not_run)
     assert faces_module.available_face_backends()[-1] == "none"
+
+
+def test_the_pose_solve_puts_the_face_in_front_of_the_camera() -> None:
+    """Pose recovery is accurate, across head poses, through the real code path.
+
+    Scope, stated honestly: these image points are ``projectPoints`` of the
+    canonical model, so they fit it perfectly and *every* solver recovers them.
+    This checks that the tracker's arithmetic -- camera matrix, anchor order,
+    units -- round-trips; it cannot see a solver choice going wrong.  The
+    mirrored-solution regression is covered by
+    :func:`test_a_real_turned_head_does_not_solve_behind_the_camera`, which
+    needs real landmarks precisely because perfect ones hide it.
+    """
+    import cv2
+
+    from zoomblur.faces import (
+        _ANCHOR_LANDMARKS,
+        MediaPipeFaceTracker,
+        _camera_matrix,
+        canonical_face_mesh,
+    )
+
+    width, height = 1280, 720
+    anchors = canonical_face_mesh()[0][list(_ANCHOR_LANDMARKS)]
+    camera = _camera_matrix(width, height)
+    distortion = np.zeros((4, 1), dtype=np.float64)
+
+    for name, rvec in (
+        ("front", (0.0, 0.0, 0.0)),
+        ("yaw", (0.0, 0.4, 0.0)),
+        ("yaw back", (0.0, -0.4, 0.0)),
+        ("pitch", (0.3, 0.0, 0.0)),
+        ("roll", (0.0, 0.0, 0.3)),
+    ):
+        # A head one metre away, rotated, seen the way a camera sees it.
+        truth_r = np.array(rvec, dtype=np.float64)
+        truth_t = np.array([0.0, 0.0, 1000.0], dtype=np.float64)
+        image_points = cv2.projectPoints(
+            anchors, truth_r, truth_t, camera, distortion
+        )[0].reshape(-1, 2)
+
+        # Through _to_pose, not cv2.solvePnP directly: naming the solver flag
+        # in the test means the test cannot see the flag change.
+        pose = MediaPipeFaceTracker._to_pose(
+            _fake_result(image_points, width, height), width, height
+        )
+        assert pose is not None, f"{name}: no pose recovered"
+        depth = pose.translation[2]
+        assert depth > 0, f"{name}: face solved {depth:.0f}mm BEHIND the camera"
+        assert depth == pytest.approx(1000.0, rel=0.02), f"{name}: depth {depth:.0f}mm"
+        assert np.allclose(pose.rotation, truth_r, atol=0.02), (
+            f"{name}: rotation {np.round(pose.rotation, 3)} != {rvec}"
+        )
+
+
+#: Six anchor landmarks measured off a real 1280x720 webcam frame of a turned
+#: head.  Synthetic points projected *through* the canonical model fit it
+#: perfectly and every solver recovers them; only the mismatch between a real
+#: face and the canonical one exposes the mirrored solution, so the regression
+#: needs real numbers.
+_REAL_ANCHORS_1280x720: Final = (
+    (752.66, 459.69),   #   1 nose tip
+    (741.71, 573.53),   # 152 chin
+    (643.42, 413.65),   #  33 eye, left outer corner
+    (727.69, 413.57),   # 263 eye, right outer corner
+    (707.25, 516.80),   #  61 mouth, left corner
+    (740.73, 510.53),   # 291 mouth, right corner
+)
+
+
+def _fake_result(points, width, height):
+    """A landmarker result carrying ``points`` at the anchor indices."""
+    from zoomblur.faces import _ANCHOR_LANDMARKS
+
+    class _Landmark:
+        def __init__(self, x, y):
+            self.x, self.y, self.z = x, y, 0.0
+
+    landmarks = [_Landmark(0.5, 0.5) for _ in range(max(_ANCHOR_LANDMARKS) + 1)]
+    for slot, (x, y) in zip(_ANCHOR_LANDMARKS, points):
+        landmarks[slot] = _Landmark(x / width, y / height)
+
+    class _Result:
+        face_landmarks = [landmarks]
+
+    return _Result()
+
+
+def test_a_real_turned_head_does_not_solve_behind_the_camera() -> None:
+    """The regression, with the landmarks that actually caused it.
+
+    A real face is not the canonical face, and that mismatch is what lets
+    ``SOLVEPNP_ITERATIVE`` prefer the mirrored pose: on these points it returns
+    a depth of about -873mm, at a *lower* reprojection error than the truth.
+    Every draw downstream then quietly became a no-op -- no exception, no log,
+    just no mask.
+
+    This goes through :meth:`MediaPipeFaceTracker._to_pose` on purpose, so the
+    solver flag under test is the one the app actually uses.
+    """
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    width, height = 1280, 720
+    pose = MediaPipeFaceTracker._to_pose(
+        _fake_result(_REAL_ANCHORS_1280x720, width, height), width, height
+    )
+    assert pose is not None, "no pose recovered from real landmarks"
+    depth = pose.translation[2]
+    assert depth > 0, f"face solved {depth:.0f}mm behind the camera"
+    # A head at a desk, not in the next room.
+    assert 200.0 < depth < 2000.0, f"implausible depth {depth:.0f}mm"
+
+
+def test_a_pose_behind_the_camera_is_never_published(monkeypatch) -> None:
+    """The guard itself, with a solver forced to return an impossible pose.
+
+    Asserting ``if pose is not None`` against real landmarks does not test this
+    at all: the shipped solver always returns positive depth there, so the
+    assertion never runs.  The guard has to be handed the thing it exists to
+    reject.
+    """
+    import cv2
+
+    from zoomblur.faces import MediaPipeFaceTracker
+
+    def _behind_the_camera(*_args, **_kwargs):
+        return (
+            True,
+            np.zeros((3, 1), dtype=np.float64),
+            np.array([[0.0], [0.0], [-845.0]], dtype=np.float64),
+        )
+
+    monkeypatch.setattr(cv2, "solvePnP", _behind_the_camera)
+    pose = MediaPipeFaceTracker._to_pose(
+        _fake_result(_REAL_ANCHORS_1280x720, 1280, 720), 1280, 720
+    )
+    assert pose is None, "a pose solved behind the camera was published"

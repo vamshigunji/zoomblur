@@ -615,3 +615,408 @@ def test_no_window_means_no_scene() -> None:
     draw_portal(canvas, None, np.zeros((200, 200, 3), np.uint8),
                 np.zeros((200, 200), np.float32))
     assert np.array_equal(canvas, before)
+
+
+# --- mask alignment -------------------------------------------------------
+# "Does it look right?" is not a test.  Alignment is defined here as a
+# measurable contract: the mask's own eye holes must land on the face's
+# projected eye anchors.  Everything else about the fit follows from that.
+
+
+def _eyed_mask(width=400, height=600, eye_y=400, eye_xs=(120, 280), radius=34):
+    """An opaque plate with two eye holes at a deliberately off-centre height.
+
+    ``eye_y`` at 2/3 of the height is the whole point: a placement that guesses
+    from the image's aspect ratio puts the eyes near the middle and fails,
+    which is exactly the bug this guards.
+    """
+    import cv2
+
+    mask = np.zeros((height, width, 4), dtype=np.uint8)
+    mask[:, :, :3] = 200
+    mask[:, :, 3] = 255
+    for x in eye_xs:
+        cv2.circle(mask, (x, eye_y), radius, (0, 0, 0, 0), -1)
+    return mask
+
+
+def _drawn_eye_centres(canvas, before):
+    """Centroids of the two holes the mask left in ``canvas``, left-to-right."""
+    import cv2
+
+    untouched = np.all(canvas == before, axis=2).astype(np.uint8)
+    count, _lab, stats, centroids = cv2.connectedComponentsWithStats(untouched, 8)
+    height, width = untouched.shape
+    # Holes are enclosed by paint.  A rotated plate leaves untouched wedges in
+    # the frame's corners too, and those reach the border -- same interior
+    # test the production code uses on the artwork's own alpha.
+    blobs = []
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        if x == 0 or y == 0 or x + w >= width or y + h >= height:
+            continue
+        blobs.append((area, centroids[i]))
+    blobs.sort(key=lambda b: b[0], reverse=True)
+    assert len(blobs) >= 2, "the mask's eye holes did not survive the warp"
+    return sorted((c for _a, c in blobs[:2]), key=lambda c: c[0])
+
+
+def _projected_eyes(width, height, pose):
+    import cv2
+
+    from zoomblur.faces import _MODEL_POINTS, _camera_matrix
+
+    pts, _ = cv2.projectPoints(
+        _MODEL_POINTS[2:4].astype(np.float64),
+        np.array(pose.rotation, dtype=np.float64),
+        np.array(pose.translation, dtype=np.float64),
+        _camera_matrix(width, height),
+        np.zeros((4, 1), dtype=np.float64),
+    )
+    return pts.reshape(-1, 2)
+
+
+@pytest.mark.parametrize(
+    "name, rotation",
+    [
+        ("front", (0.0, 0.0, 0.0)),
+        ("yaw", (0.0, 0.35, 0.0)),
+        ("pitch", (0.25, 0.0, 0.0)),
+        ("roll", (0.0, 0.0, 0.3)),
+    ],
+)
+def test_the_masks_eyes_land_on_the_faces_eyes(name, rotation) -> None:
+    """The alignment contract, held across head poses.
+
+    Tolerance is 5% of the eye span -- the "95% accurate" bar -- plus, for a
+    rotated head, the parallax of the mask's deliberate standoff from the face
+    (``MASK_FORWARD_OFFSET``): a mask worn in front of your face genuinely does
+    slide across it as you turn, so charging that to the alignment budget would
+    only tempt someone to "fix" it by flattening the mask onto the skin.
+    """
+    from zoomblur.faces import FacePose
+    from zoomblur.overlay import MASK_FORWARD_OFFSET, draw_face_mask
+
+    width, height = 640, 480
+    pose = FacePose(rotation=rotation, translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6)
+    canvas = _grey(width, height)
+    before = canvas.copy()
+    draw_face_mask(canvas, pose, _eyed_mask(), quad=_full_window(width, height))
+
+    drawn = _drawn_eye_centres(canvas, before)
+    target = _projected_eyes(width, height, pose)
+    span = float(np.linalg.norm(target[1] - target[0]))
+
+    # Position, not size: the midpoint of the mask's eye holes must sit on the
+    # midpoint of the face's eyes.  How far apart the holes are is the
+    # artwork's business (a cowl's slits are much wider than eyes) and is
+    # covered by the fit test below.
+    drawn_mid = (drawn[0] + drawn[1]) / 2.0
+    target_mid = (target[0] + target[1]) / 2.0
+    error = float(np.linalg.norm(drawn_mid - target_mid))
+
+    px_per_mm = span / 86.6  # the model's outer-eye-corner span
+    parallax = MASK_FORWARD_OFFSET * np.sin(np.linalg.norm(rotation)) * px_per_mm
+    budget = 0.05 * span + parallax
+    assert error < budget, (
+        f"{name}: the mask's eyes are centred {error:.1f}px off yours on a "
+        f"{span:.1f}px eye span ({error / span:.1%}); budget {budget:.1f}px "
+        f"(5% = {0.05 * span:.1f}px + {parallax:.1f}px standoff parallax)"
+    )
+
+
+def test_the_fit_is_measured_from_the_artwork() -> None:
+    from zoomblur.overlay import mask_fit
+
+    centre, eye_row, head_width = mask_fit(_eyed_mask())
+    assert centre == pytest.approx(200 / 400, abs=0.01)
+    assert eye_row == pytest.approx(400 / 600, abs=0.01)
+    assert head_width == pytest.approx(1.0, abs=0.01)  # a full-width plate
+
+
+def test_the_mask_is_sized_to_the_head_not_to_the_eye_holes() -> None:
+    """The "too big" bug: wide eye slits must not inflate the whole mask.
+
+    Two plates identical but for how far apart their eye holes sit must render
+    the same size, because they depict the same head.  Sizing off the holes
+    makes the wide-eyed one bigger, which is exactly what went wrong.
+    """
+    from zoomblur.faces import FacePose
+    from zoomblur.overlay import draw_face_mask
+
+    pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6)
+
+    widths = []
+    for eye_xs in ((160, 240), (70, 330)):  # narrow eyes vs wide slits
+        canvas = _grey(640, 480)
+        before = canvas.copy()
+        draw_face_mask(canvas, pose, _eyed_mask(eye_xs=eye_xs),
+                       quad=_full_window())
+        xs = np.nonzero(np.any(canvas != before, axis=2))[1]
+        widths.append(float(xs.max() - xs.min()))
+
+    assert widths[0] == pytest.approx(widths[1], rel=0.02), (
+        f"eye-hole spacing changed the mask's size: {widths[0]:.0f}px vs "
+        f"{widths[1]:.0f}px -- it is being sized off the holes, not the head"
+    )
+
+
+def test_the_mask_is_as_wide_as_the_head() -> None:
+    """The "good fit" contract: a full-width plate must render at head breadth.
+
+    Without this the mask can be perfectly *centred* and still be a hat or a
+    postage stamp.
+    """
+    from zoomblur.faces import FacePose
+    from zoomblur.overlay import draw_face_mask
+
+    # Independent physical numbers, NOT HEAD_WIDTH_RATIO: importing the
+    # constant that decides the sizing moves both sides of the assertion
+    # together, so the mask could render at hat size and still pass.
+    head_breadth_mm = 150.0
+    eye_corner_span_mm = 86.6
+
+    width, height = 640, 480
+    pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6)
+    canvas = _grey(width, height)
+    before = canvas.copy()
+    draw_face_mask(canvas, pose, _eyed_mask(), quad=_full_window(width, height))
+
+    xs = np.nonzero(np.any(canvas != before, axis=2))[1]
+    drawn_width = float(xs.max() - xs.min())
+    eyes = _projected_eyes(width, height, pose)
+    px_per_mm = float(np.linalg.norm(eyes[1] - eyes[0])) / eye_corner_span_mm
+    expected = head_breadth_mm * px_per_mm
+    assert drawn_width == pytest.approx(expected, rel=0.05), (
+        f"mask is {drawn_width:.0f}px wide, a {head_breadth_mm:.0f}mm head is "
+        f"{expected:.0f}px ({drawn_width / expected:.2f}x)"
+    )
+
+
+def test_a_mask_with_no_holes_falls_back_instead_of_blowing_up() -> None:
+    """A solid sticker has nothing to measure; it must still draw."""
+    from zoomblur.overlay import draw_face_mask, mask_fit
+
+    solid = np.zeros((100, 100, 4), dtype=np.uint8)
+    solid[:, :, :3] = 200
+    solid[:, :, 3] = 255
+    # What the fallback must *mean*, not what the constant happens to hold:
+    # comparing mask_fit's output to _DEFAULT_FIT is the constant against
+    # itself and passes for any value at all.
+    centre, eye_row, head_width = mask_fit(solid)
+    assert centre == pytest.approx(0.5, abs=0.05), "a solid mask must sit centred"
+    assert 0.2 < eye_row < 0.8, f"eyes at {eye_row:.2f} of the artwork is not a face"
+    assert head_width == pytest.approx(1.0, abs=0.05), (
+        "a solid plate is as wide as the head it covers"
+    )
+
+    canvas = _grey(640, 480)
+    draw_face_mask(canvas, _front_pose(), solid, quad=_full_window())
+    assert (canvas != 90).any(), "the fallback drew nothing"
+
+
+def test_the_portal_does_not_leak_the_real_room_through_a_soft_edge() -> None:
+    """The segmenter's mask is soft; the portal must not composite it soft.
+
+    A blurred background hides a fuzzy cut-out.  A *replaced* background does
+    the opposite: every part-transparent pixel mixes the real room into the
+    scene and reads as a ghost outline around the person.  Measured live, the
+    raw mask leaves ~5% of the frame part-transparent.
+    """
+    from zoomblur.overlay import draw_portal
+
+    height, width = 120, 640
+    scene = np.zeros((height, width, 3), dtype=np.uint8)  # the portal scene
+
+    # A 40px linear ramp across a 640px frame, in proportion to the ~45px band
+    # a 256-wide inference mask leaves once it is feathered and upscaled to 720p.
+    person = np.zeros((height, width), dtype=np.float32)
+    person[:, 300:340] = np.linspace(0.0, 1.0, 40, dtype=np.float32)
+    person[:, 340:] = 1.0
+
+    def blend_fraction():
+        canvas = np.full((height, width, 3), 200, dtype=np.uint8)  # "the real room"
+        draw_portal(canvas, _full_window(width, height), scene, person)
+        return float(np.mean((canvas > 15) & (canvas < 185)))
+
+    blended = blend_fraction()
+    # 2% against a measured 1.56%.  The budget is deliberately close to the
+    # real figure: a wider one still fails an edge left fully soft (5.2%) but
+    # stops noticing _PORTAL_ALPHA_LO/HI being quietly widened, which is the
+    # more likely regression.
+    assert blended < 0.02, (
+        f"{blended:.1%} of the portal is a room/scene blend -- the soft mask "
+        f"edge is leaking the real background into the scene"
+    )
+
+
+def test_the_person_cut_out_is_mirrored_with_the_canvas() -> None:
+    """The segmenter works in camera coordinates; the preview is mirrored.
+
+    Miss this flip and the cut-out lands reflected about the frame centre --
+    the real room kept in a person-shaped blob on one side, the actual person
+    replaced by scene on the other.
+    """
+    from zoomblur.overlay import draw_portal
+
+    height, width = 40, 100
+    # The person occupies the left half of the *camera* frame, so on a
+    # mirrored canvas they appear on the right.
+    person = np.zeros((height, width), dtype=np.float32)
+    person[:, : width // 2] = 1.0
+
+    canvas = np.full((height, width, 3), 200, dtype=np.uint8)  # the real room
+    scene = np.zeros((height, width, 3), dtype=np.uint8)       # the portal scene
+    draw_portal(canvas, _full_window(width, height), scene, person, mirrored=True)
+
+    left, right = canvas[:, : width // 2], canvas[:, width // 2 :]
+    assert right.mean() > 190, "the person should be kept on the mirrored side"
+    assert left.mean() < 15, "the background should be replaced on the other side"
+
+
+# --- the 3D mesh warp -----------------------------------------------------
+
+
+def _canonical_mesh_pose(width, height, rotation=(0.0, 0.0, 0.0), depth=600.0):
+    """A pose whose tracked mesh is *exactly* the canonical face, projected.
+
+    With the real face equal to the model, the warp has nothing to deform, so
+    the 3D path must reproduce the flat one.  Any drift between the two is
+    then a bug in the warp rather than a real difference between faces.
+    """
+    import cv2
+
+    from zoomblur.faces import FacePose, _camera_matrix, canonical_face_mesh
+
+    verts = canonical_face_mesh()[0]
+    rvec = np.array(rotation, dtype=np.float64)
+    tvec = np.array([0.0, 0.0, depth], dtype=np.float64)
+    projected = cv2.projectPoints(
+        verts, rvec, tvec, _camera_matrix(width, height), np.zeros((4, 1))
+    )[0].reshape(-1, 2).astype(np.float32)
+    return FacePose(
+        rotation=tuple(rotation), translation=(0.0, 0.0, depth),
+        anchors=((0.0, 0.0),) * 6, mesh=projected,
+    )
+
+
+def _drawn_bbox(canvas, before):
+    changed = np.any(canvas != before, axis=2)
+    ys, xs = np.nonzero(changed)
+    assert xs.size, "nothing was drawn"
+    return float(xs.max() - xs.min()), float(ys.max() - ys.min())
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0, 6.0])
+def test_the_3d_warp_covers_the_same_artwork_as_the_flat_one(scale) -> None:
+    """The whole artwork reaches the screen at every scale, not just some of it.
+
+    A skirt built from fixed expansion factors cannot promise this: the artwork
+    grows with --face-mask-scale and the skirt does not, so past some scale the
+    warp silently clips the outside of the mask (measured: 29% of it gone at
+    scale 6) while still looking plausible.
+
+    The bound is one-sided on purpose.  The warp must never come out *smaller*
+    than the billboard -- that is clipping -- but it is expected to come out
+    somewhat larger, because the flat path lays the artwork on a plane while
+    this one lays it on a surface: the nose sits ~31mm nearer the camera than
+    the plane does and so projects bigger.  Demanding equality would be
+    demanding that the 3D warp do nothing.
+    """
+    from zoomblur.overlay import draw_face_mask, draw_face_mask_3d
+
+    width, height = 640, 480
+    # Back the camera off in step with the artwork, so the mask always lands
+    # well inside the frame.  Otherwise at a large scale both paths are clipped
+    # by the frame edge to the same width and the comparison is vacuous --
+    # it cannot see a skirt that clips, because the frame clips first.
+    pose = _canonical_mesh_pose(width, height, depth=600.0 * scale)
+    mask = _eyed_mask()
+    quad = _full_window(width, height)
+
+    flat = _grey(width, height)
+    before = flat.copy()
+    draw_face_mask(flat, pose, mask, quad=quad, scale=scale)
+    flat_w, flat_h = _drawn_bbox(flat, before)
+
+    warped = _grey(width, height)
+    draw_face_mask_3d(warped, pose, mask, quad=quad, scale=scale)
+    warp_w, warp_h = _drawn_bbox(warped, before)
+
+    for axis, warped_px, flat_px in (("wide", warp_w, flat_w), ("tall", warp_h, flat_h)):
+        ratio = warped_px / flat_px
+        assert ratio > 0.95, (
+            f"scale {scale}: warp is {warped_px:.0f}px {axis}, flat is "
+            f"{flat_px:.0f}px ({ratio:.2f}x) -- the skirt is clipping the artwork"
+        )
+        assert ratio < 1.35, (
+            f"scale {scale}: warp is {warped_px:.0f}px {axis} against a "
+            f"{flat_px:.0f}px billboard ({ratio:.2f}x) -- surface relief should "
+            f"be a bulge, not a blow-up"
+        )
+
+
+def test_the_3d_warp_follows_a_face_that_is_not_the_canonical_one() -> None:
+    """It must actually deform, or it is an expensive way to draw a billboard."""
+    from zoomblur.overlay import draw_face_mask_3d
+
+    width, height = 640, 480
+    pose = _canonical_mesh_pose(width, height)
+    mask = _eyed_mask()
+    quad = _full_window(width, height)
+
+    canonical = _grey(width, height)
+    draw_face_mask_3d(canonical, pose, mask, quad=quad)
+
+    # The same head, with a jaw pushed 25px lower: a real face the model does
+    # not describe.  Only the lower third moves, so the top of the mask should
+    # be untouched and the bottom should not be.
+    from dataclasses import replace
+
+    moved = pose.mesh.copy()
+    lower = moved[:, 1] > np.median(moved[:, 1])
+    moved[lower, 1] += 25.0
+    deformed = _grey(width, height)
+    draw_face_mask_3d(deformed, replace(pose, mesh=moved), mask, quad=quad)
+
+    assert not np.array_equal(canonical, deformed), "the warp ignored the mesh"
+
+
+def test_the_3d_warp_falls_back_to_the_flat_mask_without_a_mesh() -> None:
+    """No mesh, no warp -- but still a mask, not a blank frame."""
+    from dataclasses import replace
+
+    from zoomblur.overlay import draw_face_mask, draw_face_mask_3d
+
+    width, height = 640, 480
+    pose = _canonical_mesh_pose(width, height)
+    mask = _eyed_mask()
+    quad = _full_window(width, height)
+
+    flat = _grey(width, height)
+    draw_face_mask(flat, pose, mask, quad=quad)
+
+    fell_back = _grey(width, height)
+    draw_face_mask_3d(fell_back, replace(pose, mesh=None), mask, quad=quad)
+
+    assert np.array_equal(flat, fell_back), "the fallback is not the flat mask"
+
+
+def test_the_3d_warp_survives_a_mask_larger_than_the_frame() -> None:
+    """Triangles reaching outside the ROI must clip, not crash.
+
+    At a large scale a single triangle's bounding box can exceed the whole
+    region being drawn into, which used to index a truncated scratch buffer
+    and raise ``IndexError`` mid-frame.
+    """
+    from zoomblur.overlay import draw_face_mask_3d
+
+    width, height = 200, 150  # deliberately smaller than the warped artwork
+    pose = _canonical_mesh_pose(width, height, depth=250.0)
+    canvas = _grey(width, height)
+    draw_face_mask_3d(canvas, pose, _eyed_mask(), quad=_full_window(width, height),
+                      scale=6.0)
+    assert (canvas != 90).any(), "nothing drawn"

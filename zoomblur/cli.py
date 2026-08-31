@@ -251,8 +251,53 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help=(
-            "image to show behind you inside the hand-framed window. Needs "
-            "--track-hands: with no window there is no portal"
+            "image to show behind you, replacing your real background. With "
+            "--track-hands it appears only inside the window your hands frame; "
+            "without it, across the whole picture"
+        ),
+    )
+    effect.add_argument(
+        "--batman-mode",
+        dest="batman_mode",
+        action="store_true",
+        help=(
+            "the whole thing at once: bundled Batman cowl warped onto your face "
+            "in 3D, Gotham behind you, sent to the virtual camera. Equivalent to "
+            "--face-mask --face-mask-3d --portal-scene <gotham> --augment-output "
+            "--no-blur, and any of those given explicitly still wins. Add "
+            "--track-hands to shrink it into a portal your fingers frame"
+        ),
+    )
+    effect.add_argument(
+        "--augment-output",
+        dest="augment_output",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "send the portal, mask and fingertips to the virtual camera too, "
+            "so Zoom/Meet/Teams see them. Off by default: the preview shows "
+            "the effects, the meeting sees only the blur"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-3d",
+        dest="face_mask_3d",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "warp the mask onto the tracked face mesh instead of a flat plane: "
+            "it bends over the nose and cheeks and foreshortens when you turn. "
+            "Costs several times more per frame"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-debug",
+        dest="face_mask_debug",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "mark the six landmarks the head pose is solved from, so you can "
+            "see whether the mask's eye holes sit on your eyes"
         ),
     )
     effect.add_argument(
@@ -262,9 +307,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=(
-            "how wide the mask sits across the face, as a multiple of your "
-            "eye-corner span (default 1.35). The right value depends on the "
-            "artwork: a small domino wants ~1.35, a full cowl ~2.1"
+            "fine-tune the fit (default 1.0). The mask is auto-sized so its "
+            "own eye holes land on your eyes, so 1.0 is the measured fit and "
+            "this only nudges it bigger or smaller"
         ),
     )
 
@@ -330,9 +375,34 @@ def _resolve_config_path(raw: str | None) -> pathlib.Path | None:
     return pathlib.Path(raw).expanduser()
 
 
+#: Bundled looks, applied before any explicit flag so that
+#: ``--batman-mode --no-augment-output`` still means what it says.  A preset is
+#: only a set of defaults; it is never the last word.
+_ASSETS: Final[pathlib.Path] = pathlib.Path(__file__).with_name("data")
+
+_PRESETS: dict[str, dict[str, Any]] = {
+    "batman": {
+        # Explicitly off: a saved config with hand tracking on would otherwise
+        # leave the whole preset invisible until both hands are raised, which
+        # looks exactly like the feature being broken.  --batman-mode
+        # --track-hands is how you ask for the finger-framed portal.
+        "hand_tracking": False,
+        "face_mask": True,
+        "face_mask_3d": True,
+        "face_mask_path": str(_ASSETS / "batman" / "cowl.png"),
+        "face_mask_scale": 1.0,
+        "portal_scene": str(_ASSETS / "batman" / "gotham.jpg"),
+        "augment_output": True,
+        "blur_enabled": False,
+    },
+}
+
+
 def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
     """Layer explicitly supplied CLI flags on top of the persisted settings."""
     overrides: dict[str, Any] = {}
+    if getattr(args, "batman_mode", False):
+        overrides.update(_PRESETS["batman"])
     if args.camera is not None:
         overrides["camera_index"] = args.camera
     if args.width is not None:
@@ -361,6 +431,12 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["portal_scene"] = args.portal_scene
     if args.face_mask_scale is not None:
         overrides["face_mask_scale"] = args.face_mask_scale
+    if args.face_mask_debug is not None:
+        overrides["face_mask_debug"] = args.face_mask_debug
+    if args.face_mask_3d is not None:
+        overrides["face_mask_3d"] = args.face_mask_3d
+    if args.augment_output is not None:
+        overrides["augment_output"] = args.augment_output
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()
@@ -814,13 +890,6 @@ def _cmd_run(
 ) -> int:
     """Stream the blurred camera until the user quits, then save settings."""
     from zoomblur.pipeline import Pipeline
-
-    if settings.face_mask and not settings.hand_tracking:
-        _err(
-            f"{PROG}: warning: --face-mask needs --track-hands too - the mask "
-            "renders only inside the window your hands frame, so with hand "
-            "tracking off nothing will be drawn"
-        )
 
     sink_label = "null sink (--dry-run)" if dry_run else "virtual camera"
     preview: list[Any] = []

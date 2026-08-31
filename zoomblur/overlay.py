@@ -19,13 +19,16 @@ Design contract
 * ``mirrored`` exists because :class:`~zoomblur.ui.PreviewWindow` flips the
   canvas before the overlay runs.  Without it every dot -- and the mask --
   lands on the wrong side.
-* :func:`draw_face_mask` draws nothing without a ``quad``: the mask exists
-  only inside the window the hands frame, never across the whole frame.
+* :func:`draw_face_mask` draws nothing without a ``quad``.  The caller decides
+  what that window is: the quadrilateral the fingers frame while hands are
+  tracked, or the whole frame when they are not (see
+  :meth:`~zoomblur.ui.PreviewWindow._window`).
 """
 
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Final, Sequence
 
 import cv2
@@ -40,8 +43,13 @@ __all__ = [
     "draw_portal",
     "load_mask_rgba",
     "PLACEHOLDER_MASK_SIZE",
+    "mask_fit",
+    "HEAD_WIDTH_RATIO",
+    "draw_face_anchors",
+    "augment",
+    "window_quad",
     "draw_face_mask",
-    "MASK_WIDTH_RATIO",
+    "draw_face_mask_3d",
     "MASK_FORWARD_OFFSET",
 ]
 
@@ -57,15 +65,16 @@ TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
 #: Size of the drawn placeholder mask, in pixels.
 PLACEHOLDER_MASK_SIZE: Final[tuple[int, int]] = (400, 160)
 
-#: Mask width as a multiple of the canonical eye-corner span (86.6mm).
-#: Larger covers more of the face; too large and it detaches at the edges.
-MASK_WIDTH_RATIO: Final[float] = 1.35
-
 #: Millimetres to lift the mask plane toward the viewer from the outer-eye-
-#: corner depth (``_MODEL_POINTS``' z = -26), so it sits proud of the eye
-#: sockets rather than coplanar with them. Too large and it floats visibly
-#: off the face.
+#: corner depth (``_MODEL_POINTS``' z, -41.9 on the canonical mesh), so it sits
+#: proud of the eye sockets rather than coplanar with them.  Too large and it
+#: floats visibly off the face.
 MASK_FORWARD_OFFSET: Final[float] = 12.0
+
+#: Millimetres in front of the camera a mask plane must sit to be drawn at all.
+#: Nearer than this the perspective divide explodes and the artwork smears
+#: across the frame; a face that close fills the view anyway.
+_MIN_CAMERA_DEPTH: Final[float] = 1.0
 
 _mask_cache: dict[str | None, np.ndarray] = {}
 
@@ -296,6 +305,7 @@ def draw_fingertips(
     return canvas
 
 
+#: Alpha range remapped to a hard 0/1 edge before compositing the portal.
 def draw_portal(
     canvas: np.ndarray,
     quad: "np.ndarray | None",
@@ -330,17 +340,325 @@ def draw_portal(
     if mirrored:
         scene = scene[:, ::-1]
 
-    person = person_mask[y0:y1, x0:x1]
+    if mirrored:
+        # ``person_mask`` comes from the segmenter in camera coordinates, but
+        # ``quad`` and the ROI are in the *mirrored* canvas's coordinates.
+        # Without this flip the cut-out lands reflected about the frame centre:
+        # the real room is kept in a person-shaped blob on the wrong side while
+        # the actual person is replaced by scene.
+        person_mask = person_mask[:, ::-1]
+    # Harden the edge: a soft mask hides segmentation error behind a *blurred*
+    # background, but replacing the background instead ghosts the real room
+    # through every half-transparent pixel.
+    person = np.clip((person_mask[y0:y1, x0:x1] - 0.35) / 0.30, 0.0, 1.0)
     if person.ndim == 2:
         person = person[:, :, None]
 
-    window = np.zeros((roi_h, roi_w), dtype=np.uint8)
-    cv2.fillPoly(window, [quad - np.array([x0, y0], dtype=np.int32)], 255)
-    inside = (window > 0)[:, :, None].astype(np.float32)
+    inside = (_window_mask(quad, x0, y0, roi_w, roi_h) > 0)[:, :, None].astype(np.float32)
 
     # scene behind, person in front, and the whole thing only inside the window
     portal = scene * (1.0 - person) + roi * person
     roi[:] = (portal * inside + roi * (1.0 - inside)).astype(np.uint8)
+    return canvas
+
+
+#: Fallback fit for artwork with no eye holes to measure: eyes at 42% down,
+#: centred, artwork as wide as the head.  A guess, but only where there is
+#: nothing to measure.
+_DEFAULT_FIT: Final[tuple[float, float, float]] = (0.5, 0.42, 1.0)
+
+#: Head breadth as a multiple of the canonical outer-eye-corner span (86.6mm).
+#: ~150mm over ~86.6mm: a cowl covers the whole head, ears included, so this
+#: is head breadth rather than the narrower cheekbone width.
+HEAD_WIDTH_RATIO: Final[float] = 1.7
+
+
+def mask_fit(mask_rgba: np.ndarray) -> tuple[float, float, float]:
+    """Measure the artwork: ``(centre_x, eye_row, head_width)`` as 0-1 fractions.
+
+    Two different things are read off the alpha channel, because they answer
+    two different questions:
+
+    * **Where** the mask goes is set by the eye holes -- a cut-out states where
+      its eyes are by having holes there.
+    * **How big** it is comes from how wide the artwork is *at* that eye row.
+      It cannot come from the eye holes: a cowl's eye openings are far wider
+      than eyes and their centres sit correspondingly wider than real pupils,
+      so sizing by them inflates the whole mask.  Artwork width against head
+      breadth is the correspondence that actually holds.
+    """
+    mask_h, mask_w = mask_rgba.shape[:2]
+    if mask_rgba.shape[2] < 4:
+        return _DEFAULT_FIT
+    alpha = mask_rgba[:, :, 3]
+    holes = (alpha < 128).astype(np.uint8)
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(holes, 8)
+
+    # Eye holes are *interior*: everything transparent that reaches the border
+    # is background around the artwork, not a hole through it.
+    interior = []
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        if x == 0 or y == 0 or x + w >= mask_w or y + h >= mask_h:
+            continue
+        if area < 0.0005 * mask_w * mask_h:  # speckle from keying the artwork
+            continue
+        interior.append((area, float(centroids[i][0]), float(centroids[i][1])))
+
+    if len(interior) < 2:
+        return _DEFAULT_FIT
+    interior.sort(reverse=True)  # by area: the eyes dominate a face cut-out
+    (_a1, cx1, cy1), (_a2, cx2, cy2) = interior[:2]
+    if abs(cy1 - cy2) > 0.1 * mask_h:  # not a left/right pair at one height
+        return _DEFAULT_FIT
+
+    eye_row = (cy1 + cy2) / 2.0
+    opaque_at_eyes = np.nonzero(alpha[int(round(eye_row))] > 128)[0]
+    if opaque_at_eyes.size < 2:  # no artwork across the eye row to measure
+        return _DEFAULT_FIT
+    head_width = float(opaque_at_eyes.max() - opaque_at_eyes.min())
+    if head_width < 0.05 * mask_w:  # degenerate, would blow up the scale
+        return _DEFAULT_FIT
+    return ((cx1 + cx2) / 2.0 / mask_w, eye_row / mask_h, head_width / mask_w)
+
+
+#: Fraction past the artwork's edge the skirt ring sits, so interpolation at
+#: the boundary has something to sample and the last row of pixels is not
+#: clipped.
+_SKIRT_MARGIN: Final[float] = 1.02
+
+
+def _window_mask(quad: np.ndarray, x0: int, y0: int, roi_w: int, roi_h: int) -> np.ndarray:
+    """A 0/255 mask of ``quad`` in ROI-local coordinates."""
+    window = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    cv2.fillPoly(window, [quad - np.array([x0, y0], dtype=np.int32)], 255)
+    return window
+
+
+def _blend_rgba(canvas, warped, quad, x0, y0, y1, x1) -> None:
+    """Alpha-composite an RGBA ROI onto ``canvas``, clipped to ``quad``.
+
+    Both mask paths end this way: warp the artwork into an ROI, then let it
+    through only inside the window.  One copy, so the flat and warped draws
+    cannot drift apart in how they land on the frame.
+    """
+    roi = canvas[y0:y1, x0:x1]
+    roi_h, roi_w = roi.shape[:2]
+    window = _window_mask(quad, x0, y0, roi_w, roi_h)
+    alpha = ((warped[:, :, 3].astype(np.float32) / 255.0) * (window > 0))[:, :, None]
+    roi[:] = (warped[:, :, :3] * alpha + roi * (1.0 - alpha)).astype(np.uint8)
+
+
+def _mask_plane(mask_rgba: np.ndarray, scale: float) -> tuple[float, float, float, float]:
+    """Where the artwork sits in model space: ``(x_left, y_top, width, height)``.
+
+    Size comes from head breadth, position from the artwork's own eye holes
+    (see :func:`mask_fit`).  Both draw paths use this, so a flat mask and a
+    warped one cannot disagree about the fit.
+    """
+    from zoomblur.faces import _MODEL_POINTS  # noqa: PLC0415
+
+    mask_h, mask_w = mask_rgba.shape[:2]
+    fu_centre, fv_eyes, fu_head = mask_fit(mask_rgba)
+    eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])
+    plane_w = eye_span * HEAD_WIDTH_RATIO * float(scale) / fu_head
+    plane_h = plane_w * (mask_h / mask_w)  # never distort the artwork
+    return (-fu_centre * plane_w, float(_MODEL_POINTS[2][1]) + fv_eyes * plane_h,
+            plane_w, plane_h)
+
+
+@lru_cache(maxsize=1)
+def _warp_triangles() -> tuple[np.ndarray, int, int]:
+    """``(triangles, face_count, ring_size)`` for the face mesh plus one skirt ring.
+
+    The canonical mesh covers the face and stops, so artwork reaching past it
+    (a cowl's crown, ears, jaw) has no mesh to ride on.  One ring of vertices
+    carries that outer artwork rigidly; the triangle list bridging the mesh's
+    silhouette to that ring never changes, so it is built once here while the
+    ring's *positions* are computed per draw from the artwork's own extent.
+    """
+    from zoomblur.faces import canonical_face_mesh  # noqa: PLC0415
+
+    _verts, tris, loop = canonical_face_mesh()
+    face_count, ring_size = len(_verts), len(loop)
+    strips = []
+    for i in range(ring_size):
+        j = (i + 1) % ring_size
+        # Two triangles bridging silhouette edge i->j to the ring.
+        strips.append((loop[i], loop[j], face_count + i))
+        strips.append((loop[j], face_count + j, face_count + i))
+    return (
+        np.vstack([tris, np.array(strips, dtype=np.int32)]),
+        face_count,
+        ring_size,
+    )
+
+
+def _skirt_ring(x_left: float, y_top: float, plane_w: float, plane_h: float) -> np.ndarray:
+    """Ring vertices on the artwork's own boundary, one per silhouette vertex.
+
+    Each silhouette vertex is pushed straight out from the face centre until it
+    reaches the edge of the artwork rectangle, so the skirt encloses exactly
+    what the artwork covers -- at any ``--face-mask-scale``.  A fixed ladder of
+    expansion factors cannot do that: too small and it clips the artwork, too
+    large and it hands ``warpAffine`` huge empty triangles to fill.
+    """
+    from zoomblur.faces import _MODEL_POINTS, canonical_face_mesh  # noqa: PLC0415
+
+    verts, _tris, loop = canonical_face_mesh()
+    plane_z = float(_MODEL_POINTS[2][2]) + MASK_FORWARD_OFFSET
+    centre = verts[loop].mean(axis=0)
+
+    direction = verts[loop][:, :2] - centre[:2]
+    # Slab test: how far along each ray until it leaves the artwork rectangle.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tx = np.where(
+            direction[:, 0] >= 0,
+            (x_left + plane_w - centre[0]) / direction[:, 0],
+            (x_left - centre[0]) / direction[:, 0],
+        )
+        ty = np.where(
+            direction[:, 1] >= 0,
+            (y_top - centre[1]) / direction[:, 1],
+            (y_top - plane_h - centre[1]) / direction[:, 1],
+        )
+    reach = np.nanmin(np.where(np.isfinite([tx, ty]), [tx, ty], np.inf), axis=0)
+    reach = np.maximum(reach, 1.0) * _SKIRT_MARGIN
+
+    ring = np.empty((len(loop), 3), dtype=np.float64)
+    ring[:, :2] = centre[:2] + direction * reach[:, None]
+    ring[:, 2] = plane_z
+    return ring
+
+
+def draw_face_mask_3d(
+    canvas: np.ndarray,
+    pose: "FacePose | None",
+    mask_rgba: np.ndarray,
+    *,
+    quad: "np.ndarray | None" = None,
+    mirrored: bool = False,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """Warp ``mask_rgba`` onto the tracked face *mesh* rather than a flat plane.
+
+    Same contract as :func:`draw_face_mask` -- same arguments, same clipping,
+    mutates ``canvas`` in place -- but the artwork is cut into triangles that
+    follow the face's actual geometry, so it bends over the nose and cheeks and
+    foreshortens when the head turns instead of sliding like a sticker.
+
+    Falls back to the flat placement whenever there is no mesh to warp onto,
+    which keeps this a drop-in replacement rather than a second code path the
+    caller has to reason about.
+    """
+    mesh = None if pose is None else getattr(pose, "mesh", None)
+    if mesh is None:
+        return draw_face_mask(
+            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale
+        )
+    if quad is None:
+        return canvas
+
+    from zoomblur.faces import _camera_matrix, canonical_face_mesh  # noqa: PLC0415
+
+    height, width = canvas.shape[:2]
+    tris, face_count, _ring_size = _warp_triangles()
+    if len(mesh) < face_count:
+        return draw_face_mask(
+            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale
+        )
+
+    # The same plane the flat placement uses, so a mask that is correctly sized
+    # and centred flat stays so here.
+    mask_h, mask_w = mask_rgba.shape[:2]
+    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale)
+    verts = np.vstack(
+        [canonical_face_mesh()[0], _skirt_ring(x_left, y_top, plane_w, plane_h)]
+    )
+    source = np.empty((len(verts), 2), dtype=np.float32)
+    source[:, 0] = (verts[:, 0] - x_left) / plane_w * mask_w
+    source[:, 1] = (y_top - verts[:, 1]) / plane_h * mask_h
+
+    # The skirt is rigid: it rides the solved pose, exactly as the flat mask does.
+    rotation = np.array(pose.rotation, dtype=np.float64)
+    skirt = verts[face_count:]
+    camera_z = (cv2.Rodrigues(rotation)[0] @ skirt.T)[2] + float(pose.translation[2])
+    if not np.all(camera_z > _MIN_CAMERA_DEPTH):
+        return canvas
+    projected, _ = cv2.projectPoints(
+        skirt, rotation, np.array(pose.translation, dtype=np.float64),
+        _camera_matrix(width, height), np.zeros((4, 1), dtype=np.float64),
+    )
+    target = np.vstack([mesh[:face_count], projected.reshape(-1, 2)]).astype(np.float32)
+    if mirrored:
+        target[:, 0] = (width - 1) - target[:, 0]
+    if not np.isfinite(target).all():
+        return canvas
+
+    # One ROI for the whole warp: the mask's bounding box, clipped to the
+    # window and the frame, so cost tracks the mask's size not the frame's.
+    x0 = max(0, int(target[:, 0].min()), int(quad[:, 0].min()))
+    x1 = min(width, int(target[:, 0].max()) + 1, int(quad[:, 0].max()) + 1)
+    y0 = max(0, int(target[:, 1].min()), int(quad[:, 1].min()))
+    y1 = min(height, int(target[:, 1].max()) + 1, int(quad[:, 1].max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return canvas
+    roi_w, roi_h = x1 - x0, y1 - y0
+    target -= (x0, y0)
+
+    warped = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
+    patch_mask = np.empty((roi_h, roi_w), dtype=np.uint8)
+    for tri in tris:
+        dst_tri = target[tri]
+        bx, by, bw, bh = cv2.boundingRect(dst_tri)
+        # Clip to the ROI *before* warping.  A triangle reaching outside it
+        # would otherwise have pixels rendered only to be thrown away, and at
+        # large --face-mask-scale its bounding box can exceed the ROI outright,
+        # which silently truncated the scratch buffer into a shape mismatch.
+        x_from, y_from = max(bx, 0), max(by, 0)
+        x_to, y_to = min(bx + bw, roi_w), min(by + bh, roi_h)
+        if x_to <= x_from or y_to <= y_from:
+            continue
+        # float32 on both sides: getAffineTransform rejects float64, and
+        # subtracting an int tuple from a float32 array promotes to float64.
+        local = dst_tri - np.array((x_from, y_from), dtype=np.float32)
+        transform = cv2.getAffineTransform(source[tri], local)
+        patch = cv2.warpAffine(
+            mask_rgba, transform, (x_to - x_from, y_to - y_from),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0),
+        )
+        cover = patch_mask[: y_to - y_from, : x_to - x_from]
+        cover.fill(0)
+        cv2.fillConvexPoly(cover, local.astype(np.int32), 255)
+        inside = cover > 0
+        warped[y_from:y_to, x_from:x_to][inside] = patch[inside]
+
+    _blend_rgba(canvas, warped, quad, x0, y0, y1, x1)
+    return canvas
+
+
+def draw_face_anchors(
+    canvas: np.ndarray, pose: "FacePose | None", *, mirrored: bool = False
+) -> np.ndarray:
+    """Mark the six landmarks the pose was solved from -- an alignment ruler.
+
+    The mask is placed so its eye holes land on the two eye anchors, so
+    "is it aligned?" becomes a thing you can look at: if the eye crosses sit
+    in the eye holes, the fit is right, and if they do not, the drift is
+    visible and measurable instead of a matter of taste.
+    """
+    if pose is None or not pose.anchors:
+        return canvas
+    width = canvas.shape[1]
+    eyes = (2, 3)  # outer eye corners: the pair the mask is anchored to
+    for i, (x, y) in enumerate(pose.anchors):
+        px = int(round(width - 1 - x if mirrored else x))
+        py = int(round(y))
+        colour = (80, 240, 80) if i in eyes else (200, 200, 200)
+        size = 9 if i in eyes else 5
+        cv2.line(canvas, (px - size, py), (px + size, py), colour, 1, cv2.LINE_AA)
+        cv2.line(canvas, (px, py - size), (px, py + size), colour, 1, cv2.LINE_AA)
     return canvas
 
 
@@ -351,7 +669,7 @@ def draw_face_mask(
     *,
     quad: "np.ndarray | None" = None,
     mirrored: bool = False,
-    scale: float = MASK_WIDTH_RATIO,
+    scale: float = 1.0,
 ) -> np.ndarray:
     """Warp ``mask_rgba`` onto the face described by ``pose``.
 
@@ -392,26 +710,34 @@ def draw_face_mask(
     from zoomblur.faces import _MODEL_POINTS, _camera_matrix  # noqa: PLC0415
 
     height, width = canvas.shape[:2]
-    eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])  # outer eye corners, 33 -> 263
-    half_w = eye_span * float(scale) / 2.0
     mask_h, mask_w = mask_rgba.shape[:2]
-    half_h = half_w * (mask_h / mask_w)
-    cy = float(_MODEL_POINTS[2][1])  # eye height
     cz = float(_MODEL_POINTS[2][2]) + MASK_FORWARD_OFFSET
+    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale)
 
     # Corners in face-plane order matching ``src`` below: TL, TR, BR, BL.
     corners_3d = np.array(
         [
-            (-half_w, cy + half_h, cz),
-            (half_w, cy + half_h, cz),
-            (half_w, cy - half_h, cz),
-            (-half_w, cy - half_h, cz),
+            (x_left, y_top, cz),
+            (x_left + plane_w, y_top, cz),
+            (x_left + plane_w, y_top - plane_h, cz),
+            (x_left, y_top - plane_h, cz),
         ],
         dtype=np.float64,
     )
+    rotation = np.array(pose.rotation, dtype=np.float64)
+    # Reject a plane at or behind the camera *before* projecting.  Checking
+    # the projected points for inf/nan is not enough: a Z of a few ulps above
+    # zero divides out to huge-but-finite coordinates that pass isfinite and
+    # then smear the artwork across the whole frame.
+    camera_z = (
+        cv2.Rodrigues(rotation)[0] @ corners_3d.T
+    )[2] + float(pose.translation[2])
+    if not np.all(camera_z > _MIN_CAMERA_DEPTH):
+        return canvas
+
     projected, _ = cv2.projectPoints(
         corners_3d,
-        np.array(pose.rotation, dtype=np.float64),
+        rotation,
         np.array(pose.translation, dtype=np.float64),
         _camera_matrix(width, height),
         np.zeros((4, 1), dtype=np.float64),
@@ -446,11 +772,79 @@ def draw_face_mask(
         flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0),
     )
 
-    window = np.zeros((roi_h, roi_w), dtype=np.uint8)
-    cv2.fillPoly(window, [quad - np.array([x0, y0], dtype=np.int32)], 255)
+    _blend_rgba(canvas, warped, quad, x0, y0, y1, x1)
+    return canvas
 
-    alpha = (warped[:, :, 3].astype(np.float32) / 255.0) * (window > 0)
-    roi = canvas[y0:y1, x0:x1]
-    roi[:] = (warped[:, :, :3] * alpha[:, :, None]
-              + roi * (1.0 - alpha[:, :, None])).astype(np.uint8)
+
+def window_quad(fingertips, width: int, height: int, *, hand_tracking: bool,
+                mirrored: bool = False) -> "np.ndarray | None":
+    """The region the augmentations may touch.
+
+    With hands tracked this is the quadrilateral the fingers frame, and "no
+    window, no augmentation" holds.  With hand tracking off there is no window
+    concept at all, so the whole frame is the window.
+    """
+    if not hand_tracking:
+        return np.array(
+            [(0, 0), (width, 0), (width, height), (0, height)], dtype=np.int32
+        )
+    return hand_quad(fingertips, width, height, mirrored=mirrored)
+
+
+def augment(
+    canvas: np.ndarray,
+    settings,
+    *,
+    fingertips=(),
+    face_pose=None,
+    person_mask=None,
+    mirrored: bool = False,
+) -> np.ndarray:
+    """Draw the portal, the mask and the fingertips onto ``canvas`` in place.
+
+    One composition shared by the preview window and the outgoing virtual-camera
+    frame, so what a meeting sees and what you see cannot drift apart.  The two
+    differ only in ``mirrored``: the preview flips the image, the outgoing frame
+    does not.
+
+    Every draw is individually guarded.  A broken overlay must cost you an
+    effect, never the video feed -- for the sink especially, an exception here
+    would stall a live meeting.
+    """
+    height, width = canvas.shape[:2]
+    window = window_quad(
+        fingertips, width, height,
+        hand_tracking=bool(settings.hand_tracking), mirrored=mirrored,
+    )
+
+    if settings.portal_scene and person_mask is not None and window is not None:
+        try:
+            draw_portal(
+                canvas, window,
+                load_mask_rgba(settings.portal_scene)[:, :, :3],
+                person_mask, mirrored=mirrored,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Portal overlay failed", exc_info=True)
+
+    if settings.face_mask:
+        try:
+            if settings.face_mask_debug:
+                draw_face_anchors(canvas, face_pose, mirrored=mirrored)
+            draw = draw_face_mask_3d if settings.face_mask_3d else draw_face_mask
+            draw(
+                canvas, face_pose,
+                load_mask_rgba(settings.face_mask_path or None),
+                quad=window, mirrored=mirrored,
+                scale=float(settings.face_mask_scale),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Face mask overlay failed", exc_info=True)
+
+    if settings.hand_tracking:
+        try:
+            draw_fingertips(canvas, fingertips, mirrored=mirrored)
+        except Exception:  # noqa: BLE001
+            logger.debug("Fingertip overlay failed", exc_info=True)
+
     return canvas

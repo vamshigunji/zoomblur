@@ -43,6 +43,12 @@ zoomblur = "zoomblur.cli:main"
 packages = ["zoomblur"]
 include-package-data = false
 
+# The canonical face mesh (MediaPipe's 468-vertex reference model, Apache 2.0)
+# ships with the package: the 3D mask warp needs it and nothing is downloaded
+# at runtime, matching how the segmentation models are handled.
+[tool.setuptools.package-data]
+zoomblur = ["data/*.npz", "data/batman/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

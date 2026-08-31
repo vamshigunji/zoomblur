@@ -339,96 +339,24 @@ class PreviewWindow:
         return buf
 
     def _compose(self, frame_bgr: np.ndarray, timings: "StageTimings | None") -> np.ndarray:
+        from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
+
         canvas = self._canvas(frame_bgr)
         settings = self._settings()
-        # Portal first (scene behind you), then the mask, then the border --
-        # each clipped to the same window the fingers frame.
-        if settings.portal_scene:
-            self._draw_portal(canvas, settings)
-        if settings.face_mask:
-            self._draw_face_mask(canvas, settings)
-        if settings.hand_tracking:
-            self._draw_fingertips(canvas, settings)
+        # The same composition the virtual camera gets, mirrored to match the
+        # preview.  Shared so what a meeting sees and what you see agree.
+        overlay.augment(
+            canvas,
+            settings,
+            fingertips=getattr(self.pipeline, "fingertips", ()),
+            face_pose=getattr(self.pipeline, "face_pose", None),
+            person_mask=getattr(self.pipeline, "person_mask", None),
+            mirrored=bool(settings.mirror_preview),
+        )
+        # HUD last, and preview-only: it is instrumentation, not an effect.
         if self.show_hud:
             self._draw_hud(canvas, timings)
         return canvas
-
-    def _draw_fingertips(self, canvas: np.ndarray, settings: Settings) -> None:
-        """Draw the tracker's latest points; never let a drawing bug kill the loop.
-
-        ``_canvas`` has already mirrored the image when ``mirror_preview`` is on,
-        so the flag is passed through and the overlay draws x at ``1 - x``.
-        """
-        from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
-
-        try:
-            overlay.draw_fingertips(
-                canvas,
-                getattr(self.pipeline, "fingertips", ()),
-                mirrored=bool(settings.mirror_preview),
-            )
-        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
-            logger.debug("Fingertip overlay failed", exc_info=True)
-
-    def _draw_portal(self, canvas: np.ndarray, settings: Settings) -> None:
-        """Put the scene behind you, inside the hand-framed window only.
-
-        Needs both a window and the segmenter's mask; without either there is
-        nothing to composite and nothing is drawn.
-        """
-        from zoomblur import overlay  # noqa: PLC0415 - matches the sibling draws
-
-        try:
-            person = getattr(self.pipeline, "person_mask", None)
-            if person is None:
-                return
-            height, width = canvas.shape[:2]
-            window = overlay.hand_quad(
-                getattr(self.pipeline, "fingertips", ()),
-                width,
-                height,
-                mirrored=bool(settings.mirror_preview),
-            )
-            if window is None:
-                return
-            scene = overlay.load_mask_rgba(settings.portal_scene)[:, :, :3]
-            overlay.draw_portal(
-                canvas, window, scene, person,
-                mirrored=bool(settings.mirror_preview),
-            )
-        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
-            logger.debug("Portal overlay failed", exc_info=True)
-
-    def _draw_face_mask(self, canvas: np.ndarray, settings: Settings) -> None:
-        """Warp the mask onto the tracked face; never let a drawing bug kill the loop.
-
-        Preview-only, like :meth:`_draw_fingertips` -- this draws on the
-        window's own copy of the frame, never on the frame that reaches the
-        virtual camera.
-        """
-        from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
-
-        try:
-            height, width = canvas.shape[:2]
-            # The mask lives only inside the window the hands frame. No
-            # window, no augmentation -- hand_quad returns None and
-            # draw_face_mask draws nothing.
-            window = overlay.hand_quad(
-                getattr(self.pipeline, "fingertips", ()),
-                width,
-                height,
-                mirrored=bool(settings.mirror_preview),
-            )
-            overlay.draw_face_mask(
-                canvas,
-                getattr(self.pipeline, "face_pose", None),
-                overlay.load_mask_rgba(settings.face_mask_path or None),
-                quad=window,
-                mirrored=bool(settings.mirror_preview),
-                scale=float(settings.face_mask_scale),
-            )
-        except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview
-            logger.debug("Face mask overlay failed", exc_info=True)
 
     def _draw_hud(self, canvas: np.ndarray, timings: "StageTimings | None") -> None:
         height, width = canvas.shape[:2]

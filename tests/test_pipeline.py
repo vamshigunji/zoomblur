@@ -1329,3 +1329,133 @@ def test_a_camera_that_comes_back_keeps_the_stream_alive() -> None:
     assert pipe.frames_processed == 8
     assert pipe.last_error is None, "a recovered error must be cleared"
     assert sink is pipe._sink, "the sink must survive a camera failure"
+
+
+# --- augmenting the outgoing frame ---------------------------------------
+
+
+def _augmenting_settings(**over):
+    """Settings with an effect on, and a stub scene/mask that always draws."""
+    from zoomblur.config import Settings
+
+    base = dict(
+        blur_enabled=False,
+        hand_tracking=False,   # so the whole frame is the window
+        face_mask=True,
+        segmentation_backend="none",
+        show_preview=False,
+    )
+    base.update(over)
+    return Settings(**base).clamped()
+
+
+def _pose_facing_camera():
+    from zoomblur.faces import FacePose
+
+    return FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6)
+
+
+class _StubFaceTracker:
+    """Always reports the same head-on face.
+
+    Injected rather than left to the real tracker, which finds no face in a
+    synthetic test frame and clears the pose -- leaving nothing to draw and a
+    test that cannot tell "the effect is off" from "there was no face".
+    """
+
+    name = "stub"
+
+    def track(self, frame_bgr):
+        return _pose_facing_camera()
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_virtual_camera_gets_the_effects_when_asked(fake_camera) -> None:
+    """--augment-output is the difference between a private demo and a filter.
+
+    Without it the preview shows a Batman mask and the meeting sees a plain
+    face, which is the one failure mode a user cannot detect from their own
+    screen.
+    """
+    from zoomblur.pipeline import Pipeline
+
+    def _sent_frame(augment: bool):
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=augment),
+            sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=1)
+        assert sink.frames, "nothing reached the sink"
+        return sink.frames[-1].copy()
+
+    plain = _sent_frame(False)
+    augmented = _sent_frame(True)
+
+    # Two real runs of the same pipeline, differing only in the flag.  Compared
+    # against each other rather than against the camera's frame: reaching into
+    # the fixture for a "source" that may not exist makes the assertion vanish
+    # instead of fail.
+    assert not np.array_equal(plain, augmented), (
+        "the outgoing frame is identical with and without --augment-output -- "
+        "the effects never reached the sink"
+    )
+    changed = float(np.mean(np.any(plain != augmented, axis=2)))
+    assert changed > 0.01, f"only {changed:.2%} of the outgoing frame changed"
+
+
+def test_the_virtual_camera_is_left_alone_by_default(fake_camera) -> None:
+    """The default must stay preview-only: a meeting is not a thing to change
+    by accident."""
+    from zoomblur.pipeline import Pipeline
+
+    drawn: list[bool] = []
+    import zoomblur.overlay as overlay_module
+
+    original = overlay_module.augment
+
+    def _spy(canvas, settings, **kw):
+        drawn.append(True)
+        return canvas
+
+    overlay_module.augment = _spy
+    try:
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=False), sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=1)
+    finally:
+        overlay_module.augment = original
+
+    assert not drawn, "the outgoing frame was augmented without being asked"
+
+
+def test_a_broken_overlay_does_not_stall_the_outgoing_feed(fake_camera) -> None:
+    """A drawing bug mid-meeting must cost an effect, never the video."""
+    import zoomblur.overlay as overlay_module
+
+    from zoomblur.pipeline import Pipeline
+
+    original = overlay_module.augment
+
+    def _explode(canvas, settings, **kw):
+        raise RuntimeError("overlay bug")
+
+    overlay_module.augment = _explode
+    try:
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=True), sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=2)
+    finally:
+        overlay_module.augment = original
+
+    assert len(sink.frames) == 2, "the feed stopped when an overlay raised"

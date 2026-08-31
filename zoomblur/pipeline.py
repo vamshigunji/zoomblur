@@ -9,8 +9,8 @@ first time the pipeline starts.  That is what makes the loop testable
 without hardware: tests pass fakes, production passes nothing.
 
 The track and face stages are side branches, not links in the chain: their
-output goes only to the preview window, never into the frame the virtual
-camera sends on - see :mod:`zoomblur.hands` and :mod:`zoomblur.faces` for
+output goes to the preview window, and to the outgoing frame only when
+``augment_output`` is set - see :mod:`zoomblur.hands` and :mod:`zoomblur.faces` for
 why.
 
 Design contract
@@ -627,6 +627,31 @@ class Pipeline:
         return self._stats
 
     # -- one frame ------------------------------------------------------
+    def _augment_quietly(self, frame: np.ndarray, settings: Settings) -> np.ndarray:
+        """Draw the effects onto the outgoing frame; never let one stop the feed.
+
+        Unmirrored, unlike the preview: a virtual camera sends the real
+        orientation and the conferencing app mirrors your self-view itself.
+
+        This is the one place the preview-only rule is deliberately suspended
+        (see the module docstring).  It stays opt-in, and it stays guarded --
+        during a meeting a drawing bug must cost an effect, not the video.
+        """
+        try:
+            from zoomblur import overlay  # noqa: PLC0415 - optional at import time
+
+            return overlay.augment(
+                frame,
+                settings,
+                fingertips=self.fingertips,
+                face_pose=self.face_pose,
+                person_mask=self.person_mask,
+                mirrored=False,
+            )
+        except Exception:  # noqa: BLE001 - a broken overlay must not stall the feed
+            logger.debug("Outgoing augmentation failed", exc_info=True)
+            return frame
+
     def _stamp(self, frame: np.ndarray, settings: Settings) -> np.ndarray:
         """Burn live state into the frame that goes OUT to the virtual camera.
 
@@ -769,7 +794,17 @@ class Pipeline:
         # process" from "the preview is". The copy also keeps putText out of
         # CameraSource's reusable capture buffer, which `output` aliases when
         # blur is off.
-        outgoing = self._stamp(output.copy(), settings) if self.debug_overlay else output
+        # Augmentation time is folded into the "blur" stage rather than given
+        # its own: three copies of _STAGES would have to agree, and `total`
+        # already carries the cost.  Worth knowing when reading a slow frame.
+        if settings.augment_output:
+            outgoing = self._augment_quietly(output.copy(), settings)
+        else:
+            outgoing = output
+        if self.debug_overlay:
+            outgoing = self._stamp(
+                outgoing if outgoing is not output else output.copy(), settings
+            )
         t_blur = time.perf_counter()
 
         sink.send(outgoing)

@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
@@ -71,26 +72,37 @@ ENV_FACE_MODEL: Final[str] = "ZOOMBLUR_FACE_MODEL"
 #: unaffected by expression, unlike lips or brows.
 _ANCHOR_LANDMARKS: Final[tuple[int, ...]] = (1, 152, 33, 263, 61, 291)
 
-#: The same six points on a canonical face, in millimetres, nose tip at the
-#: origin.  +x points toward the subject's own right, +y is up, +z is out of
-#: the face.  "left"/"right" in the labels below are always anatomical -- the
-#: subject's own left and right, not screen-left/right as they appear in an
-#: unmirrored frontal image -- so the subject's RIGHT eye (landmark 263) has
-#: positive x and the subject's LEFT eye (landmark 33) has negative x, exactly
-#: as the rows below already do; do not "fix" that sign.
-#: solvePnP pairs these with the detected 2D points *positionally*, so this
-#: array's order must match :data:`_ANCHOR_LANDMARKS` exactly.
-_MODEL_POINTS: Final[np.ndarray] = np.array(
-    [
-        (0.0, 0.0, 0.0),        # 1   nose tip
-        (0.0, -63.6, -12.5),    # 152 chin
-        (-43.3, 32.7, -26.0),   # 33  left eye, outer corner
-        (43.3, 32.7, -26.0),    # 263 right eye, outer corner
-        (-28.9, -28.9, -24.1),  # 61  mouth, left corner
-        (28.9, -28.9, -24.1),   # 291 mouth, right corner
-    ],
-    dtype=np.float64,
-)
+_FACE_MESH_FILE: Final[str] = "canonical_face.npz"
+
+
+@lru_cache(maxsize=1)
+def canonical_face_mesh() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(vertices, triangles, silhouette)`` for the canonical face.
+
+    MediaPipe's 468-vertex reference model -- the geometry the landmarker was
+    trained against, and the same kind of asset Snap and Meta ship with their
+    AR tooling -- in millimetres, nose tip at the origin, rescaled so the outer
+    eye corners span exactly 86.6mm.  +x is toward the subject's own right, +y
+    up, +z out of the face; "left"/"right" are anatomical, not screen-left, so
+    the subject's RIGHT eye (landmark 263) has positive x.  Do not "fix" that.
+
+    ``triangles`` is (898, 3) vertex indices and ``silhouette`` is the ordered
+    loop of boundary vertices -- the mesh's outline, which the 3D warp extends
+    outward to cover artwork reaching past the face.
+    """
+    path = pathlib.Path(__file__).with_name("data") / _FACE_MESH_FILE
+    with np.load(path) as data:
+        return (
+            data["vertices"].astype(np.float64),
+            data["triangles"].astype(np.int32),
+            data["boundary"].astype(np.int32),
+        )
+
+
+#: The six anchor points, pulled from the canonical mesh.  solvePnP pairs these
+#: with the detected 2D points *positionally*, so the order matches
+#: :data:`_ANCHOR_LANDMARKS` exactly.
+_MODEL_POINTS: Final[np.ndarray] = canonical_face_mesh()[0][list(_ANCHOR_LANDMARKS)]
 
 #: Width the frame is downscaled to before inference, aspect preserved.
 _INFERENCE_WIDTH: Final[int] = 256
@@ -138,6 +150,11 @@ class FacePose:
     rotation: tuple[float, float, float]
     translation: tuple[float, float, float]
     anchors: tuple[tuple[float, float], ...]
+    #: All 468 tracked landmarks in image pixels, (468, 2) float32, in the same
+    #: vertex order as :func:`canonical_face_mesh`.  ``None`` when the detector
+    #: returned fewer points than the canonical mesh has vertices -- the 3D
+    #: warp then has nothing to warp onto and the flat placement is used.
+    mesh: "np.ndarray | None" = None
 
 
 class FaceTracker(Protocol):
@@ -314,16 +331,34 @@ class MediaPipeFaceTracker:
             image_points,
             _camera_matrix(width, height),
             np.zeros((4, 1), dtype=np.float64),
-            flags=cv2.SOLVEPNP_ITERATIVE,
+            # SQPNP, not ITERATIVE.  ITERATIVE is a local refinement with no
+            # initial guess, and on a model with real depth it happily settles
+            # into the mirrored solution -- the face reconstructed *behind* the
+            # camera, at a lower reprojection error than the true pose.  SQPNP
+            # is a global solver; on the canonical model it is both correct and
+            # measurably more accurate than ITERATIVE ever was on the old one.
+            flags=cv2.SOLVEPNP_SQPNP,
         )
         if not ok:
             # No pose, no mask, no guess.
             logger.debug("solvePnP did not converge for this frame")
             return None
+        if float(tvec.reshape(3)[2]) <= 0.0:
+            # A face behind the camera is a solver artefact, not a face.
+            logger.debug("Rejecting a pose solved behind the camera")
+            return None
+        vertex_count = len(canonical_face_mesh()[0])
+        mesh = None
+        if len(landmarks) >= vertex_count:
+            mesh = np.array(
+                [(p.x * width, p.y * height) for p in landmarks[:vertex_count]],
+                dtype=np.float32,
+            )
         return FacePose(
             rotation=tuple(float(v) for v in rvec.reshape(3)),
             translation=tuple(float(v) for v in tvec.reshape(3)),
             anchors=tuple((float(x), float(y)) for x, y in image_points),
+            mesh=mesh,
         )
 
     def _downscaled(self, frame_bgr: np.ndarray) -> np.ndarray:

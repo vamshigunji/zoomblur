@@ -745,13 +745,16 @@ def test_face_mask_image_flag_sets_the_path() -> None:
     assert settings.face_mask_path == "/tmp/mine.png"
 
 
-def test_face_mask_without_hand_tracking_warns(
+def test_face_mask_without_hand_tracking_does_not_warn(
     capsys: pytest.CaptureFixture[str], fake_camera: list[Any], tmp_path: pathlib.Path
 ) -> None:
-    """The mask renders only inside the window two hands frame (see
-    zoomblur.ui.PreviewWindow._draw_face_mask), so --face-mask alone -
-    without --track-hands - draws nothing and gives no other sign anything
-    is wrong. A first-run trap without a warning."""
+    """--face-mask alone must NOT warn about --track-hands any more.
+
+    It used to: the mask once rendered only inside the window two hands frame,
+    so --face-mask on its own drew nothing.  That is no longer true -- with
+    hand tracking off the whole frame is the window (see
+    zoomblur.ui.PreviewWindow._window) -- and a warning telling the user
+    nothing will be drawn is now the opposite of what happens."""
     import zoomblur.pipeline as pipeline_module
 
     original_run = pipeline_module.Pipeline.run
@@ -777,7 +780,9 @@ def test_face_mask_without_hand_tracking_warns(
 
     assert code == 0
     err = capsys.readouterr().err
-    assert "--track-hands" in err
+    assert "--track-hands" not in err, (
+        "stale warning: --face-mask works on its own now"
+    )
 
 
 def test_face_mask_with_hand_tracking_does_not_warn(
@@ -868,3 +873,85 @@ def test_face_hint_when_everything_works() -> None:
     from zoomblur.cli import _face_hint
 
     assert _face_hint(True, pathlib.Path("/fake/face_landmarker.task"), True) == []
+
+
+# --- --batman-mode --------------------------------------------------------
+
+
+def _settings_for(argv: list[str]):
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    args = build_parser().parse_args(argv)
+    return _apply_overrides(Settings().clamped(), args)
+
+
+def test_batman_mode_turns_the_whole_thing_on() -> None:
+    """One flag, or the feature is a six-flag incantation nobody remembers."""
+    settings = _settings_for(["--batman-mode"])
+
+    assert settings.face_mask is True
+    assert settings.face_mask_3d is True
+    assert settings.portal_scene, "no scene behind you"
+    assert settings.augment_output is True, "the meeting would see none of it"
+    assert settings.blur_enabled is False
+
+
+def test_batman_modes_assets_actually_ship() -> None:
+    """The preset points at bundled files, not at whatever was on one laptop.
+
+    A preset naming a path that only exists on the machine it was written on is
+    worse than no preset: it fails at the point of use, with a blank effect and
+    no error.
+    """
+    settings = _settings_for(["--batman-mode"])
+
+    for label, raw in (("cowl", settings.face_mask_path),
+                       ("scene", settings.portal_scene)):
+        path = pathlib.Path(raw)
+        assert path.is_file(), f"{label} missing: {raw}"
+        assert "zoomblur" in path.parts, f"{label} is not bundled with the package"
+
+
+def test_an_explicit_flag_still_beats_the_preset() -> None:
+    """A preset is a set of defaults, never the last word.
+
+    --batman-mode --no-augment-output has to mean what it says, or you cannot
+    try the look privately before inflicting it on a meeting.
+    """
+    settings = _settings_for(["--batman-mode", "--no-augment-output"])
+    assert settings.augment_output is False
+
+    settings = _settings_for(["--batman-mode", "--no-face-mask-3d"])
+    assert settings.face_mask_3d is False
+    assert settings.face_mask is True, "the rest of the preset should survive"
+
+    settings = _settings_for(["--batman-mode", "--face-mask-scale", "2.5"])
+    assert settings.face_mask_scale == pytest.approx(2.5)
+
+
+def test_batman_mode_is_off_unless_asked() -> None:
+    settings = _settings_for([])
+    assert settings.face_mask is False
+    assert settings.augment_output is False
+
+
+def test_batman_mode_draws_without_hands_in_shot() -> None:
+    """The preset must not be invisible on a config that has hands tracked.
+
+    With hand tracking on and no hands raised there is no window, so every
+    effect draws nothing -- indistinguishable from the feature being broken.
+    A saved config carrying hand_tracking=True must not be able to do that to
+    a preset whose whole point is "turn it all on".
+    """
+    from zoomblur.cli import _apply_overrides, build_parser
+    from zoomblur.config import Settings
+
+    persisted = Settings(hand_tracking=True).clamped()
+    args = build_parser().parse_args(["--batman-mode"])
+    settings = _apply_overrides(persisted, args)
+    assert settings.hand_tracking is False
+
+    # ...and asking for the portal explicitly still works.
+    args = build_parser().parse_args(["--batman-mode", "--track-hands"])
+    assert _apply_overrides(persisted, args).hand_tracking is True

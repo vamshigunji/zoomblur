@@ -277,3 +277,58 @@ Measured in the real pipeline after pinning: the `track` stage costs 7.12 ms mea
 The clip is guarded by `test_nothing_is_drawn_outside_the_window`, which needed three attempts to write honestly: an axis-aligned window makes the test vacuous (the bounding-box crop alone satisfies it), and the excluded wedge has to overlap where the mask actually lands or the polygon mask is unobservable. It now uses a slanted window with the wedge in the lower half, and allows a 1.5px tolerance because `cv2.fillPoly` rasterises a diagonal edge by pixel centres — measured worst case 0.43px, against tens of pixels for a genuine spill.
 
 **Revisit when.** Something other than a face wants to render into the window — a themed background, a second overlay — at which point `hand_quad()` is already the right seam and the clip logic should move out of `draw_face_mask` into a shared compositor.
+
+## D14 — The window is whatever the caller says it is, not always the hand frame
+
+**Decision.** `overlay.window_quad()` decides the region augmentations may touch:
+the quadrilateral the fingers frame while `hand_tracking` is on, the whole frame
+when it is off. `draw_face_mask`, `draw_face_mask_3d` and `draw_portal` still
+refuse to draw without a window; they simply no longer assume what it is. This
+supersedes D13's "no window, no augmentation" as an *absolute* — the rule now
+holds only while hands are being tracked.
+
+**Context.** D13's "Revisit when" called this: *"Something other than a face
+wants to render into the window — a themed background, a second overlay — at
+which point `hand_quad()` is already the right seam."* Both arrived. The portal
+needed the same clip, and `--face-mask` alone was unusable as an alignment rig
+because it could never draw: without hands there was no window, so nothing
+rendered and nothing said why.
+
+**Consequence.** `t` became a live toggle between two looks — effects filling
+the frame, or collapsing into the portal you frame with your fingers. One
+`PreviewWindow._window` feeds both the mask and the portal so they cannot
+disagree. A startup warning telling users `--face-mask` "needs `--track-hands`"
+was deleted; it had become the opposite of the truth, and the test pinning it
+now asserts its absence.
+
+**Revisit when.** A third window source appears (a face-sized ROI, a manual
+crop) — `window_quad` is the seam, and it should take the window rather than
+infer it from a setting.
+
+## D15 — Augmentations can reach the virtual camera, but only when asked
+
+**Decision.** `overlay.augment()` composites the portal, mask and fingertips,
+and is called twice: by `PreviewWindow._compose` (mirrored) and, when
+`augment_output` is set, by `Pipeline._augment_quietly` on a copy of the
+outgoing frame (unmirrored). Default off. This supersedes D10's "preview-only,
+never into the frame the virtual camera sends on".
+
+**Context.** Preview-only was right while fingertip dots were a debugging aid.
+It stopped being right once the effect *was* the product: a Batman cowl nobody
+in the meeting can see is a private demo. It is also the one failure a user
+cannot detect from their own screen — the preview looks perfect while the call
+sees a plain face.
+
+**Consequence.** One composition, so what a meeting sees and what you see cannot
+drift apart; the only difference is `mirrored`, because a virtual camera sends
+true orientation and the conferencing app mirrors self-view itself. The sink
+path is guarded: a drawing bug mid-meeting costs an effect, never the video —
+`test_a_broken_overlay_does_not_stall_the_outgoing_feed` fails with
+`PipelineError: 60 consecutive frame failures` if that guard is removed. Cost
+roughly doubles for the effects, since preview and output each composite; at
+1280x720 with the 3D warp that is ~13.9 fps, and `--no-preview` buys it back.
+Augmentation time is folded into the `blur` stage rather than getting its own,
+because three copies of `_STAGES` would have to agree for one number.
+
+**Revisit when.** The preview and the sink want to share one composited buffer
+— possible only when `mirror_preview` is off, so it needs a real reason.

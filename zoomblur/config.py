@@ -139,8 +139,18 @@ class Settings:
     # -- face mask overlay (see docs/superpowers/sdd) --------------------
     face_mask: bool = False
     face_mask_path: str = ""
-    face_mask_scale: float = 1.35
+    face_mask_scale: float = 1.0
     portal_scene: str = ""
+    #: Draw the landmarks the pose was solved from, so mask alignment can be
+    #: checked by eye against the same anchors the placement uses.
+    face_mask_debug: bool = False
+    #: Warp the mask onto the tracked face mesh instead of a flat plane.  Much
+    #: better fit, several times the cost -- see ``draw_face_mask_3d``.
+    face_mask_3d: bool = False
+    #: Send the portal/mask/fingertips to the virtual camera too, not just the
+    #: preview.  Off by default: what a meeting sees is not a thing to change
+    #: by accident.
+    augment_output: bool = False
 
     # -- validation -----------------------------------------------------
     def clamped(self) -> "Settings":
@@ -196,6 +206,9 @@ class Settings:
             face_mask=_to_bool(self.face_mask, defaults["face_mask"]),
             face_mask_path=str(self.face_mask_path),
             portal_scene=str(self.portal_scene),
+            face_mask_debug=_to_bool(self.face_mask_debug, defaults["face_mask_debug"]),
+            face_mask_3d=_to_bool(self.face_mask_3d, defaults["face_mask_3d"]),
+            augment_output=_to_bool(self.augment_output, defaults["augment_output"]),
             face_mask_scale=_clamp_float(
                 self.face_mask_scale, 0.2, 6.0, defaults["face_mask_scale"]
             ),

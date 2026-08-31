@@ -250,7 +250,7 @@ def test_compose_passes_the_hand_window_to_the_face_mask() -> None:
     try:
         for label, tips, expect_window in (("two hands", two, True), ("one hand", two[:1], False)):
             pipeline = _StubPipeline(
-                Settings(face_mask=True, hand_tracking=False, mirror_preview=False).clamped(),
+                Settings(face_mask=True, hand_tracking=True, mirror_preview=False).clamped(),
                 fingertips=tips,
                 face_pose=object(),
             )
@@ -265,3 +265,87 @@ def test_compose_passes_the_hand_window_to_the_face_mask() -> None:
                 assert seen["quad"] is None, f"{label}: a window was passed with one hand"
     finally:
         overlay_module.draw_face_mask = original
+
+
+def test_face_mask_covers_the_whole_frame_when_hands_are_not_tracked() -> None:
+    """--face-mask on its own is the alignment rig: with hand tracking off
+    there is no window concept, so the mask must draw across the frame.
+
+    Without this the mask would be silently invisible whenever the hands are
+    not up, which makes checking the fit against a real face impossible.
+    """
+    import numpy as np
+
+    import zoomblur.overlay as overlay_module
+    from zoomblur.config import Settings
+    from zoomblur.ui import PreviewWindow
+
+    seen: dict = {}
+
+    def _spy(canvas, pose, mask_rgba, *, quad=None, mirrored=False, **_kw):
+        seen["quad"] = quad
+        return canvas
+
+    original = overlay_module.draw_face_mask
+    overlay_module.draw_face_mask = _spy
+    try:
+        pipeline = _StubPipeline(
+            Settings(face_mask=True, hand_tracking=False, mirror_preview=False).clamped(),
+            fingertips=(),  # no hands at all
+            face_pose=object(),
+        )
+        window = PreviewWindow(pipeline)
+        window.show_hud = False
+        window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+    finally:
+        overlay_module.draw_face_mask = original
+
+    quad = seen["quad"]
+    assert quad is not None, "no window passed with hand tracking off"
+    # The whole 96x64 frame, so the clip is a no-op rather than a crop.
+    assert quad[:, 0].min() == 0 and quad[:, 0].max() == 96
+    assert quad[:, 1].min() == 0 and quad[:, 1].max() == 64
+
+
+def test_the_portal_covers_the_whole_frame_when_hands_are_not_tracked() -> None:
+    """The portal and the mask must agree on where the magic is allowed.
+
+    With hands tracked, both are confined to the finger frame.  With hand
+    tracking off there is no frame to speak of, so both apply everywhere --
+    a scene gated on a window that can never open would just draw nothing.
+    """
+    import numpy as np
+
+    import zoomblur.overlay as overlay_module
+    from zoomblur.config import Settings
+    from zoomblur.ui import PreviewWindow
+
+    seen: dict = {}
+
+    def _spy(canvas, quad, scene_bgr, person_mask, **_kw):
+        seen["quad"] = quad
+        return canvas
+
+    original = overlay_module.draw_portal
+    overlay_module.draw_portal = _spy
+    try:
+        pipeline = _StubPipeline(
+            Settings(
+                portal_scene="unused-by-the-spy",
+                hand_tracking=False,
+                face_mask=False,
+                mirror_preview=False,
+            ).clamped(),
+            fingertips=(),  # no hands at all
+        )
+        pipeline.person_mask = np.ones((64, 96), dtype=np.float32)
+        window = PreviewWindow(pipeline)
+        window.show_hud = False
+        window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+    finally:
+        overlay_module.draw_portal = original
+
+    quad = seen.get("quad")
+    assert quad is not None, "the portal was skipped with hand tracking off"
+    assert quad[:, 0].min() == 0 and quad[:, 0].max() == 96
+    assert quad[:, 1].min() == 0 and quad[:, 1].max() == 64
