@@ -72,3 +72,6 @@ zoomblur-config.json
 
 # --- Superpowers SDD scratch ---
 .superpowers/
+
+# nano-banana output
+generated_imgs/

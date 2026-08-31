@@ -72,7 +72,7 @@ _EXIT_ERROR: Final[int] = 1
 _EXIT_CAMERA: Final[int] = 2
 _EXIT_VCAM: Final[int] = 3
 
-_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "track", "blur", "send", "total")
+_STAGES: Final[tuple[str, ...]] = ("capture", "segment", "track", "face", "blur", "send", "total")
 
 
 # --------------------------------------------------------------------------- #
@@ -139,8 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Flags override the saved configuration; the effective settings are "
             "written back on a clean exit. Preview keys: q/ESC quit, b toggle "
-            "blur, +/- adjust blur, t toggle fingertip tracking, s save, "
-            "h toggle the HUD."
+            "blur, +/- adjust blur, t toggle fingertip tracking, f toggle the "
+            "face mask, s save, h toggle the HUD."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -221,6 +221,97 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="1-4",
         help="how many hands to track at once (default: 2)",
     )
+    effect.add_argument(
+        "--face-mask",
+        dest="face_mask",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "warp a mask onto your tracked face in the preview window "
+            "(default: off). Preview-only - never sent to the virtual camera. "
+            "Persisted like every other setting, so --no-face-mask is how you "
+            "turn it back off"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-image",
+        dest="face_mask_image",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "PNG (with alpha) to use as the face mask instead of the built-in "
+            "placeholder"
+        ),
+    )
+    effect.add_argument(
+        "--portal-scene",
+        dest="portal_scene",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "image to show behind you, replacing your real background. With "
+            "--track-hands it appears only inside the window your hands frame; "
+            "without it, across the whole picture"
+        ),
+    )
+    effect.add_argument(
+        "--batman-mode",
+        dest="batman_mode",
+        action="store_true",
+        help=(
+            "the whole thing at once: bundled Batman cowl warped onto your face "
+            "in 3D, Gotham behind you, sent to the virtual camera. Equivalent to "
+            "--face-mask --face-mask-3d --portal-scene <gotham> --augment-output "
+            "--no-blur, and any of those given explicitly still wins. Add "
+            "--track-hands to shrink it into a portal your fingers frame"
+        ),
+    )
+    effect.add_argument(
+        "--augment-output",
+        dest="augment_output",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "send the portal, mask and fingertips to the virtual camera too, "
+            "so Zoom/Meet/Teams see them. Off by default: the preview shows "
+            "the effects, the meeting sees only the blur"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-3d",
+        dest="face_mask_3d",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "warp the mask onto the tracked face mesh instead of a flat plane: "
+            "it bends over the nose and cheeks and foreshortens when you turn. "
+            "Costs several times more per frame"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-debug",
+        dest="face_mask_debug",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "mark the six landmarks the head pose is solved from, so you can "
+            "see whether the mask's eye holes sit on your eyes"
+        ),
+    )
+    effect.add_argument(
+        "--face-mask-scale",
+        dest="face_mask_scale",
+        type=float,
+        default=None,
+        metavar="N",
+        help=(
+            "fine-tune the fit (default 1.0). The mask is auto-sized so its "
+            "own eye holes land on your eyes, so 1.0 is the measured fit and "
+            "this only nudges it bigger or smaller"
+        ),
+    )
 
     output = parser.add_argument_group("output")
     output.add_argument(
@@ -284,9 +375,34 @@ def _resolve_config_path(raw: str | None) -> pathlib.Path | None:
     return pathlib.Path(raw).expanduser()
 
 
+#: Bundled looks, applied before any explicit flag so that
+#: ``--batman-mode --no-augment-output`` still means what it says.  A preset is
+#: only a set of defaults; it is never the last word.
+_ASSETS: Final[pathlib.Path] = pathlib.Path(__file__).with_name("data")
+
+_PRESETS: dict[str, dict[str, Any]] = {
+    "batman": {
+        # Explicitly off: a saved config with hand tracking on would otherwise
+        # leave the whole preset invisible until both hands are raised, which
+        # looks exactly like the feature being broken.  --batman-mode
+        # --track-hands is how you ask for the finger-framed portal.
+        "hand_tracking": False,
+        "face_mask": True,
+        "face_mask_3d": True,
+        "face_mask_path": str(_ASSETS / "batman" / "cowl.png"),
+        "face_mask_scale": 1.0,
+        "portal_scene": str(_ASSETS / "batman" / "gotham.jpg"),
+        "augment_output": True,
+        "blur_enabled": False,
+    },
+}
+
+
 def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
     """Layer explicitly supplied CLI flags on top of the persisted settings."""
     overrides: dict[str, Any] = {}
+    if getattr(args, "batman_mode", False):
+        overrides.update(_PRESETS["batman"])
     if args.camera is not None:
         overrides["camera_index"] = args.camera
     if args.width is not None:
@@ -307,6 +423,20 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         overrides["hand_tracking"] = args.track_hands
     if args.max_hands is not None:
         overrides["max_hands"] = args.max_hands
+    if args.face_mask is not None:
+        overrides["face_mask"] = args.face_mask
+    if args.face_mask_image is not None:
+        overrides["face_mask_path"] = args.face_mask_image
+    if args.portal_scene is not None:
+        overrides["portal_scene"] = args.portal_scene
+    if args.face_mask_scale is not None:
+        overrides["face_mask_scale"] = args.face_mask_scale
+    if args.face_mask_debug is not None:
+        overrides["face_mask_debug"] = args.face_mask_debug
+    if args.face_mask_3d is not None:
+        overrides["face_mask_3d"] = args.face_mask_3d
+    if args.augment_output is not None:
+        overrides["augment_output"] = args.augment_output
     if overrides:
         logger.debug("CLI overrides: %s", overrides)
     return dataclasses.replace(settings, **overrides).clamped()
@@ -431,6 +561,88 @@ def _hand_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
     return []
 
 
+def _face_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> list[str]:
+    """Explain a face-backend list that offers nothing but ``none``.
+
+    Mirrors :func:`_hand_hint` exactly -- same three causes (not installed, no
+    model, probe says this build's face graph aborts) -- because
+    :func:`zoomblur.faces.face_tracking_is_safe` is the same out-of-process
+    crash probe pattern, just for the face landmarker instead of the hand one.
+    """
+    note = [
+        "note        : the face mask is unavailable, so --face-mask will show",
+        "              no mask at all (it never fakes one).",
+    ]
+    if not installed:
+        return note + [
+            "fix         : install mediapipe with:",
+            f'                pip install "{PROG}[mediapipe]"',
+        ]
+    if model is None:
+        from zoomblur.faces import ENV_FACE_MODEL  # noqa: PLC0415
+        from zoomblur.segmentation import cache_dir  # noqa: PLC0415
+
+        return note + [
+            "fix         : mediapipe is installed but has no model. Drop",
+            f"              face_landmarker.task into {cache_dir()}",
+            f"              (or point {ENV_FACE_MODEL} at one).",
+        ]
+    if not safe:
+        return note + [
+            "fix         : none available here -- mediapipe is installed and the",
+            "              model is cached, but this mediapipe build's face",
+            "              tracker crashes this Python process (the safety probe",
+            "              caught it before it could take the camera down).",
+            "              Reinstalling mediapipe or the model will not help; a",
+            "              different mediapipe/platform build might.",
+        ]
+    return []
+
+
+def _report_tracker_backend(
+    label: str,
+    available_fn: Callable[..., Sequence[str]],
+    find_model_fn: Callable[[], "pathlib.Path | None"],
+    is_safe_fn: Callable[["pathlib.Path"], bool],
+    hint_fn: Callable[[bool, "pathlib.Path | None", bool], list[str]],
+) -> None:
+    """Print one ``--check`` section: backend list, then why if it's empty.
+
+    Shared by the "hand tracking" and "face mask" sections, which were a
+    mechanical copy of each other -- same probe-then-drill-down shape, only
+    the imported names differed.
+
+    ``available_fn`` is always called with ``deep=True``: the cheap default
+    only checks that mediapipe is importable and a model file is on disk,
+    which is not enough here. On some builds MediaPipe's native graph
+    LOG(FATAL)-aborts the whole process the moment it runs -- uncatchable
+    from Python -- so this runs the cached out-of-process probe instead.
+    ``--check`` exists to prevent a confused debugging session, and
+    advertising a backend that would kill the app is the worst thing it
+    could report.
+    """
+    import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+    _out(label)
+    try:
+        backends = list(available_fn(deep=True))
+    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
+        logger.debug("%s available_*_backends() failed", label, exc_info=True)
+        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
+    else:
+        _out(f"  backends    : {', '.join(backends)}")
+        if "mediapipe" not in backends:
+            try:
+                installed = importlib.util.find_spec("mediapipe") is not None
+            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+                installed = False
+            model = find_model_fn() if installed else None
+            safe = is_safe_fn(model) if installed and model is not None else False
+            for line in hint_fn(installed, model, safe):
+                _out(f"  {line}")
+    _out("")
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -483,37 +695,24 @@ def _cmd_check() -> int:
             _out(f"  {line}")
     _out("")
 
-    _out("hand tracking")
-    try:
-        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+    from zoomblur.faces import (  # noqa: PLC0415 - deferred like the rest of this command
+        available_face_backends,
+        face_tracking_is_safe,
+        find_face_model,
+    )
+    from zoomblur.hands import (  # noqa: PLC0415
+        available_hand_backends,
+        find_hand_model,
+        mediapipe_hands_is_safe,
+    )
 
-        from zoomblur.hands import available_hand_backends  # noqa: PLC0415
-
-        # deep=True: the cheap default only checks that mediapipe is importable
-        # and a model file is on disk, which is not enough here. On some builds
-        # MediaPipe's hand graph LOG(FATAL)-aborts the whole process the moment
-        # it runs - uncatchable from Python - so this runs the cached
-        # out-of-process probe instead. --check exists to prevent a confused
-        # debugging session, and advertising a backend that would kill the app
-        # is the worst thing it could report.
-        hand_backends = list(available_hand_backends(deep=True))
-    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
-        logger.debug("available_hand_backends() failed", exc_info=True)
-        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
-    else:
-        _out(f"  backends    : {', '.join(hand_backends)}")
-        if "mediapipe" not in hand_backends:
-            from zoomblur.hands import find_hand_model, mediapipe_hands_is_safe  # noqa: PLC0415
-
-            try:
-                installed = importlib.util.find_spec("mediapipe") is not None
-            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
-                installed = False
-            model = find_hand_model() if installed else None
-            safe = mediapipe_hands_is_safe(model) if installed and model is not None else False
-            for line in _hand_hint(installed, model, safe):
-                _out(f"  {line}")
-    _out("")
+    _report_tracker_backend(
+        "hand tracking", available_hand_backends, find_hand_model, mediapipe_hands_is_safe,
+        _hand_hint,
+    )
+    _report_tracker_backend(
+        "face mask", available_face_backends, find_face_model, face_tracking_is_safe, _face_hint,
+    )
 
     if available:
         _out("Ready. Start streaming with:")
@@ -640,7 +839,7 @@ def _describe_start(pipeline: "Pipeline", settings: Settings, sink_label: str) -
     state = "on" if settings.blur_enabled else "off"
     _out(f"  blur        : {state} at strength {settings.blur_strength}")
     if settings.show_preview:
-        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  s save  h HUD")
+        _out("  preview     : q/ESC quit  b blur  +/- strength  t track  f mask  s save  h HUD")
     else:
         _out("  preview     : disabled (Ctrl-C to stop)")
     _out("")

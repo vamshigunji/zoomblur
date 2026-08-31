@@ -21,6 +21,8 @@ MODEL_URL="https://storage.googleapis.com/mediapipe-models/image_segmenter/selfi
 MODEL_MIN_BYTES=100000
 HAND_MODEL_URL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 HAND_MODEL_MIN_BYTES=1000000
+FACE_MODEL_URL="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
+FACE_MODEL_MIN_BYTES=1000000
 ASSUME_YES=0
 DO_MODEL=1
 DO_BACKEND=1
@@ -189,7 +191,43 @@ else
   fi
 fi
 
-# ------------------------------------------------------------ 6. backend ----
+# --------------------------------------------------------- 6. face model ----
+
+step "Face mask model"
+
+FACE_MODEL_PATH="$CACHE_DIR/face_landmarker.task"
+
+if [ "$DO_MODEL" = "0" ]; then
+  skip "skipped (--no-model)"
+elif [ "$HAVE_MEDIAPIPE" = "0" ]; then
+  skip "skipped (mediapipe is not installed)"
+elif [ -f "$FACE_MODEL_PATH" ] && [ "$(wc -c <"$FACE_MODEL_PATH" | tr -d ' ')" -ge "$FACE_MODEL_MIN_BYTES" ]; then
+  skip "already present at $FACE_MODEL_PATH"
+else
+  # Same story as the hand landmarker above: mediapipe 1.x ships no model of
+  # its own, so this is what turns --face-mask from "no mask, ever" into a
+  # mask that actually tracks your head.
+  mkdir -p "$CACHE_DIR"
+  TMP="$FACE_MODEL_PATH.partial"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 -o "$TMP" "$FACE_MODEL_URL" || rm -f "$TMP"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$TMP" "$FACE_MODEL_URL" || rm -f "$TMP"
+  else
+    warn "neither curl nor wget found; skipping the face model download"
+  fi
+  if [ -f "$TMP" ] && [ "$(wc -c <"$TMP" | tr -d ' ')" -ge "$FACE_MODEL_MIN_BYTES" ]; then
+    mv "$TMP" "$FACE_MODEL_PATH"
+    ok "downloaded to $FACE_MODEL_PATH"
+  else
+    rm -f "$TMP"
+    warn "download failed - --face-mask will show no mask at all."
+    warn "fetch it later with:  curl -L -o $FACE_MODEL_PATH \\"
+    warn "                        $FACE_MODEL_URL"
+  fi
+fi
+
+# ------------------------------------------------------------ 7. backend ----
 
 step "Virtual camera backend"
 
@@ -239,7 +277,7 @@ else
   warn "Unrecognised OS '$OS' - see the README for backend instructions."
 fi
 
-# ----------------------------------------------------------- 7. preflight ----
+# ----------------------------------------------------------- 8. preflight ----
 
 step "Preflight"
 set +e

@@ -191,6 +191,31 @@ class FakeHandTracker:
         self.closes += 1
 
 
+class FakeFaceTracker:
+    """A :class:`zoomblur.faces.FaceTracker` stand-in.
+
+    ``raises`` makes every :meth:`track` call fail, which is how the suite
+    proves a broken tracker cannot stop the camera.
+    """
+
+    name = "fake"
+
+    def __init__(self, pose: Any = None, *, raises: BaseException | None = None) -> None:
+        self.pose = pose
+        self.raises = raises
+        self.calls = 0
+        self.closes = 0
+
+    def track(self, frame_bgr: np.ndarray) -> Any:
+        self.calls += 1
+        if self.raises is not None:
+            raise self.raises
+        return self.pose
+
+    def close(self) -> None:
+        self.closes += 1
+
+
 # --------------------------------------------------------------------------- #
 # fixtures
 # --------------------------------------------------------------------------- #

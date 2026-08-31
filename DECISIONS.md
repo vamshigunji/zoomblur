@@ -247,3 +247,88 @@ Measured in the real pipeline after pinning: the `track` stage costs 7.12 ms mea
 **Consequence.** Fingertip tracking works out of the box instead of being available-but-inert. Background blur is unaffected; 0.10.x additionally still ships the legacy `solutions.selfie_segmentation` graph with its own bundled model, so segmentation degrades *less* badly there than on 1.x when no `.tflite` has been downloaded. The cost is that this project no longer tracks the newest mediapipe.
 
 **Revisit when.** A 1.x release fixes the hand-graph abort. Test it the cheap way first - a throwaway virtualenv plus a subprocess that constructs a `HandLandmarker` and runs one `detect_for_video` - because construction succeeding does not prove inference does, which is exactly the limit `mediapipe_hands_is_safe()`'s docstring calls out. When it passes, lift the ceiling and the probe can go back to being cheap.
+
+---
+
+## D12 — Face mask: `solvePnP` over MediaPipe's matrix, the crash probe stays, no shipped artwork
+
+**Decision.** Three decisions made together while adding `--face-mask`:
+
+1. `MediaPipeFaceTracker` recovers head pose with `cv2.solvePnP` against a fixed subset of MediaPipe's canonical face model, not MediaPipe's own facial transformation matrix (also on offer from the same `FaceLandmarker` result). `solvePnP` returns an `rvec`/`tvec` pair in OpenCV's own well-defined convention, which feeds `cv2.projectPoints` directly and is testable on its own terms: feed it known 3D points at a known pose and assert it recovers that rotation. MediaPipe's matrix is defined against its own metric space, and decoding it correctly into image space is exactly the kind of convention-guessing whose failure mode is a mask that looks *almost* right - tilted a few degrees off, or drifting at the edge of a turn - which is the hardest class of bug to notice by eye or catch with a test. `solvePnP` failing to converge reports `None`: no pose, no mask, no guess.
+2. `face_tracking_is_safe()` ships the same out-of-process crash probe as D10's `mediapipe_hands_is_safe()`, even though the face graph has not been observed to crash on this machine - only the hand graph has (D11: mediapipe 1.0.1's palm detector aborts the process; 0.10.35, the version this project pins to, does not). That the face graph works today on the pinned build proves nothing about a build it hasn't run on: the whole reason D11 exists is that a dependency bump silently swapped in a mediapipe release whose hand graph aborts the process, and there is no reason to trust the face graph would be exempt from a future regression of the same kind. One green result on one build is not a warranty; the probe is what turns "presumably fine" into "checked before it could take the camera down."
+3. The repository ships no mask artwork. `Settings.face_mask_path` is a plain string setting - empty by default - and `overlay.load_mask_rgba(None)` falls back to a small mask drawn in code (a dark oval with eye holes), not a bundled PNG. This keeps the feature usable and testable with nothing on disk, and sidesteps any question of a third party's rights to art shipped in this repo. `--face-mask-image PATH` is how you wear your own.
+
+**Context.** Task 5's overlay work and Task 7's CLI/docs work both needed an answer to "where does the mask picture come from," and the design doc had already settled the pose-source question (`docs/superpowers/specs/2026-08-30-face-mask-overlay-design.md`) before implementation started, the same way D6's transport choice was settled up front rather than discovered mid-build.
+
+**Consequence.** The face pose solve is one small, independently testable function (`_to_pose`) rather than a black box trusted because MediaPipe supplied it. `--check`'s `face mask` block costs one cached subprocess spawn the first time it (or `create_face_tracker("auto")`) is asked, exactly like hand tracking. Anyone who wants a specific character or brand mask supplies their own PNG; none is shipped, reviewed, or licensed here.
+
+**Revisit when.** A future mediapipe release is confirmed safe for both graphs on the same build (see D11's revisit condition) - at which point one probe could plausibly stand in for both, rather than each `*_is_safe()` re-verifying its own graph. Also revisit if `docs/superpowers/specs/2026-08-30-face-mask-overlay-design.md`'s solvePnP round-trip test is ever removed - it is the one test that proves the recovered pose is real rather than merely plausible.
+
+---
+
+## D13 — The face mask is clipped to the hand-framed window, and there is no window fill
+
+**Decision.** The quadrilateral the two hands frame is a *window*, not a painted surface. `overlay.hand_quad()` builds it from the first two hands' thumb and index tips in perimeter order; `overlay.draw_face_mask()` renders only inside it. `hand_quad()` returns `None` — and the mask draws nothing at all — when there are fewer than two hands, or when any of the four fingertips is outside `[0, 1]` or NaN. The white `PANEL_COLOR` fill that previously filled the same quadrilateral is gone.
+
+**Context.** The panel began as a way to prove the four corners could be tracked and filled. Once the face mask existed, the useful behaviour was the opposite: not painting the window, but showing the augmentation *through* it. "If there is no magic window then there is no augmentation" is the rule, so absence of a window is a first-class case rather than a degenerate one — three usable corners out of four would describe a confident triangle over the wrong part of the image, which is worse than describing nothing.
+
+**Consequence.** Two things fell out that were not the motivation. Cost dropped sharply: `draw_face_mask` warps and composites inside the window's bounding box instead of the full frame, measured **6.73 ms → 1.92 ms** per frame at 1280x720, and **0.04 ms** when no window exists — which matters because preview drawing is not a timed pipeline stage and so never appears in `--benchmark`. And the mask is drawn *before* the fingertip dots and spans, so the window's own border stays crisp on top of it.
+
+The clip is guarded by `test_nothing_is_drawn_outside_the_window`, which needed three attempts to write honestly: an axis-aligned window makes the test vacuous (the bounding-box crop alone satisfies it), and the excluded wedge has to overlap where the mask actually lands or the polygon mask is unobservable. It now uses a slanted window with the wedge in the lower half, and allows a 1.5px tolerance because `cv2.fillPoly` rasterises a diagonal edge by pixel centres — measured worst case 0.43px, against tens of pixels for a genuine spill.
+
+**Revisit when.** Something other than a face wants to render into the window — a themed background, a second overlay — at which point `hand_quad()` is already the right seam and the clip logic should move out of `draw_face_mask` into a shared compositor.
+
+## D14 — The window is whatever the caller says it is, not always the hand frame
+
+**Decision.** `overlay.window_quad()` decides the region augmentations may touch:
+the quadrilateral the fingers frame while `hand_tracking` is on, the whole frame
+when it is off. `draw_face_mask`, `draw_face_mask_3d` and `draw_portal` still
+refuse to draw without a window; they simply no longer assume what it is. This
+supersedes D13's "no window, no augmentation" as an *absolute* — the rule now
+holds only while hands are being tracked.
+
+**Context.** D13's "Revisit when" called this: *"Something other than a face
+wants to render into the window — a themed background, a second overlay — at
+which point `hand_quad()` is already the right seam."* Both arrived. The portal
+needed the same clip, and `--face-mask` alone was unusable as an alignment rig
+because it could never draw: without hands there was no window, so nothing
+rendered and nothing said why.
+
+**Consequence.** `t` became a live toggle between two looks — effects filling
+the frame, or collapsing into the portal you frame with your fingers. One
+`PreviewWindow._window` feeds both the mask and the portal so they cannot
+disagree. A startup warning telling users `--face-mask` "needs `--track-hands`"
+was deleted; it had become the opposite of the truth, and the test pinning it
+now asserts its absence.
+
+**Revisit when.** A third window source appears (a face-sized ROI, a manual
+crop) — `window_quad` is the seam, and it should take the window rather than
+infer it from a setting.
+
+## D15 — Augmentations can reach the virtual camera, but only when asked
+
+**Decision.** `overlay.augment()` composites the portal, mask and fingertips,
+and is called twice: by `PreviewWindow._compose` (mirrored) and, when
+`augment_output` is set, by `Pipeline._augment_quietly` on a copy of the
+outgoing frame (unmirrored). Default off. This supersedes D10's "preview-only,
+never into the frame the virtual camera sends on".
+
+**Context.** Preview-only was right while fingertip dots were a debugging aid.
+It stopped being right once the effect *was* the product: a Batman cowl nobody
+in the meeting can see is a private demo. It is also the one failure a user
+cannot detect from their own screen — the preview looks perfect while the call
+sees a plain face.
+
+**Consequence.** One composition, so what a meeting sees and what you see cannot
+drift apart; the only difference is `mirrored`, because a virtual camera sends
+true orientation and the conferencing app mirrors self-view itself. The sink
+path is guarded: a drawing bug mid-meeting costs an effect, never the video —
+`test_a_broken_overlay_does_not_stall_the_outgoing_feed` fails with
+`PipelineError: 60 consecutive frame failures` if that guard is removed. Cost
+roughly doubles for the effects, since preview and output each composite; at
+1280x720 with the 3D warp that is ~13.9 fps, and `--no-preview` buys it back.
+Augmentation time is folded into the `blur` stage rather than getting its own,
+because three copies of `_STAGES` would have to agree for one number.
+
+**Revisit when.** The preview and the sink want to share one composited buffer
+— possible only when `mirror_preview` is off, so it needs a real reason.

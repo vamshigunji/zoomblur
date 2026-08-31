@@ -9,12 +9,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from conftest import CountingSegmenter, FakeHandTracker, FakeSink, FakeSource, StrictSink
+from conftest import (
+    CountingSegmenter,
+    FakeFaceTracker,
+    FakeHandTracker,
+    FakeSink,
+    FakeSource,
+    StrictSink,
+)
 from zoomblur.capture import CameraError
 from zoomblur.config import Settings
 from zoomblur.pipeline import Pipeline, PipelineError, StageTimings, Stats
 
-_STAGES = ("capture", "segment", "track", "blur", "send", "total")
+_STAGES = ("capture", "segment", "track", "face", "blur", "send", "total")
 
 
 def _settings(**kwargs: object) -> Settings:
@@ -1179,24 +1186,33 @@ def test_tracking_does_not_change_the_outgoing_frame(blur_enabled: bool) -> None
     """The spec's load-bearing promise: the tracker reads, never writes.
 
     Nobody in the meeting may see anything. Run the same seeded source twice —
-    tracking off, then on with a tracker that *writes* into the frame it is
-    handed — and require the frames that reached the sink to be
-    byte-identical, with blur on or off.  Real trackers never write to their
-    input, but this test does not trust that -- it proves the pipeline
-    protects the outgoing frame regardless (see I5 in the final review: with
-    blur off, ``output = frame`` is the exact array a writing tracker was
-    handed, so a fake that never writes cannot catch a pipeline that fails to
-    isolate it).
+    tracking (hand and face) off, then on with a hand tracker that *writes*
+    into the frame it is handed — and require the frames that reached the
+    sink to be byte-identical, with blur on or off.  Real trackers never
+    write to their input, but this test does not trust that -- it proves the
+    pipeline protects the outgoing frame regardless (see I5 in the final
+    review: with blur off, ``output = frame`` is the exact array a writing
+    tracker was handed, so a fake that never writes cannot catch a pipeline
+    that fails to isolate it).  Face tracking is exercised alongside hand
+    tracking here so the same byte-identical guarantee is proven with the
+    face stage on too.
     """
     frames: dict[bool, list[np.ndarray]] = {}
     for tracking in (False, True):
         sink = FakeSink()
         pipeline = Pipeline(
-            Settings(width=96, height=64, hand_tracking=tracking, blur_enabled=blur_enabled).clamped(),
+            Settings(
+                width=96,
+                height=64,
+                hand_tracking=tracking,
+                face_mask=tracking,
+                blur_enabled=blur_enabled,
+            ).clamped(),
             source=FakeSource(96, 64),
             sink=sink,
             segmenter=CountingSegmenter(),
             hand_tracker=FakeHandTracker(writes=True),
+            face_tracker=FakeFaceTracker(pose="a-pose"),
         )
         with pipeline:
             pipeline.run(max_frames=2)
@@ -1205,6 +1221,70 @@ def test_tracking_does_not_change_the_outgoing_frame(blur_enabled: bool) -> None
     assert len(frames[False]) == len(frames[True]) == 2
     for off_frame, on_frame in zip(frames[False], frames[True]):
         assert np.array_equal(off_frame, on_frame)
+
+
+# --------------------------------------------------------------------------- #
+# face tracking
+# --------------------------------------------------------------------------- #
+def test_face_is_a_timed_stage() -> None:
+    from zoomblur.pipeline import _STAGES as PIPELINE_STAGES
+
+    assert "face" in PIPELINE_STAGES
+    assert PIPELINE_STAGES.index("face") == PIPELINE_STAGES.index("track") + 1
+    assert PIPELINE_STAGES.index("face") < PIPELINE_STAGES.index("blur")
+
+
+def test_the_face_tracker_is_called_once_per_frame() -> None:
+    tracker = FakeFaceTracker(pose="a-pose")
+    pipeline = Pipeline(
+        Settings(width=96, height=64, face_mask=True).clamped(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        face_tracker=tracker,
+    )
+    with pipeline:
+        pipeline.run(max_frames=3)
+    assert tracker.calls == 3
+    assert pipeline.face_pose == "a-pose"
+
+
+def test_face_tracking_disabled_never_calls_the_tracker() -> None:
+    tracker = FakeFaceTracker(pose="a-pose")
+    pipeline = Pipeline(
+        Settings(width=96, height=64, face_mask=False).clamped(),
+        source=FakeSource(96, 64),
+        sink=FakeSink(),
+        segmenter=CountingSegmenter(),
+        face_tracker=tracker,
+    )
+    with pipeline:
+        stats = pipeline.run(max_frames=3)
+    assert tracker.calls == 0
+    assert stats.stage("face")["mean"] == 0.0
+
+
+def test_a_broken_face_tracker_does_not_stop_the_camera() -> None:
+    """Routing face faults through _log_frame_failure would abort the pipeline
+    after _MAX_CONSECUTIVE_FAILURES frames -- a cosmetic bug becoming a
+    dropped meeting."""
+    from zoomblur.pipeline import _MAX_CONSECUTIVE_FAILURES
+
+    frames = _MAX_CONSECUTIVE_FAILURES + 10
+    sink = FakeSink()
+    pipeline = Pipeline(
+        Settings(width=96, height=64, face_mask=True).clamped(),
+        source=FakeSource(96, 64),
+        sink=sink,
+        segmenter=CountingSegmenter(),
+        face_tracker=FakeFaceTracker(raises=RuntimeError("landmarker exploded")),
+    )
+    with pipeline:
+        stats = pipeline.run(max_frames=frames)
+
+    assert stats.total_frames == frames
+    assert len(sink.frames) == frames
+    assert pipeline.last_error is None
 
 
 def test_a_camera_that_comes_back_keeps_the_stream_alive() -> None:
@@ -1249,3 +1329,133 @@ def test_a_camera_that_comes_back_keeps_the_stream_alive() -> None:
     assert pipe.frames_processed == 8
     assert pipe.last_error is None, "a recovered error must be cleared"
     assert sink is pipe._sink, "the sink must survive a camera failure"
+
+
+# --- augmenting the outgoing frame ---------------------------------------
+
+
+def _augmenting_settings(**over):
+    """Settings with an effect on, and a stub scene/mask that always draws."""
+    from zoomblur.config import Settings
+
+    base = dict(
+        blur_enabled=False,
+        hand_tracking=False,   # so the whole frame is the window
+        face_mask=True,
+        segmentation_backend="none",
+        show_preview=False,
+    )
+    base.update(over)
+    return Settings(**base).clamped()
+
+
+def _pose_facing_camera():
+    from zoomblur.faces import FacePose
+
+    return FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
+                    anchors=((0.0, 0.0),) * 6)
+
+
+class _StubFaceTracker:
+    """Always reports the same head-on face.
+
+    Injected rather than left to the real tracker, which finds no face in a
+    synthetic test frame and clears the pose -- leaving nothing to draw and a
+    test that cannot tell "the effect is off" from "there was no face".
+    """
+
+    name = "stub"
+
+    def track(self, frame_bgr):
+        return _pose_facing_camera()
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_virtual_camera_gets_the_effects_when_asked(fake_camera) -> None:
+    """--augment-output is the difference between a private demo and a filter.
+
+    Without it the preview shows a Batman mask and the meeting sees a plain
+    face, which is the one failure mode a user cannot detect from their own
+    screen.
+    """
+    from zoomblur.pipeline import Pipeline
+
+    def _sent_frame(augment: bool):
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=augment),
+            sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=1)
+        assert sink.frames, "nothing reached the sink"
+        return sink.frames[-1].copy()
+
+    plain = _sent_frame(False)
+    augmented = _sent_frame(True)
+
+    # Two real runs of the same pipeline, differing only in the flag.  Compared
+    # against each other rather than against the camera's frame: reaching into
+    # the fixture for a "source" that may not exist makes the assertion vanish
+    # instead of fail.
+    assert not np.array_equal(plain, augmented), (
+        "the outgoing frame is identical with and without --augment-output -- "
+        "the effects never reached the sink"
+    )
+    changed = float(np.mean(np.any(plain != augmented, axis=2)))
+    assert changed > 0.01, f"only {changed:.2%} of the outgoing frame changed"
+
+
+def test_the_virtual_camera_is_left_alone_by_default(fake_camera) -> None:
+    """The default must stay preview-only: a meeting is not a thing to change
+    by accident."""
+    from zoomblur.pipeline import Pipeline
+
+    drawn: list[bool] = []
+    import zoomblur.overlay as overlay_module
+
+    original = overlay_module.augment
+
+    def _spy(canvas, settings, **kw):
+        drawn.append(True)
+        return canvas
+
+    overlay_module.augment = _spy
+    try:
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=False), sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=1)
+    finally:
+        overlay_module.augment = original
+
+    assert not drawn, "the outgoing frame was augmented without being asked"
+
+
+def test_a_broken_overlay_does_not_stall_the_outgoing_feed(fake_camera) -> None:
+    """A drawing bug mid-meeting must cost an effect, never the video."""
+    import zoomblur.overlay as overlay_module
+
+    from zoomblur.pipeline import Pipeline
+
+    original = overlay_module.augment
+
+    def _explode(canvas, settings, **kw):
+        raise RuntimeError("overlay bug")
+
+    overlay_module.augment = _explode
+    try:
+        sink = FakeSink()
+        pipeline = Pipeline(
+            _augmenting_settings(augment_output=True), sink=sink,
+            face_tracker=_StubFaceTracker(),
+        )
+        pipeline.run(max_frames=2)
+    finally:
+        overlay_module.augment = original
+
+    assert len(sink.frames) == 2, "the feed stopped when an overlay raised"

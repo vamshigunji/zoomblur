@@ -1,15 +1,17 @@
-"""Frame pipeline: capture -> segment -> track -> blur/composite -> virtual camera.
+"""Frame pipeline: capture -> segment -> track -> face -> blur/composite ->
+virtual camera.
 
 This module owns the hot loop and nothing else.  Every collaborator (camera
-source, virtual-camera sink, segmenter, hand tracker) is injectable through
-:class:`Pipeline`'s constructor; when a collaborator is *not* injected it is
-built lazily from :class:`zoomblur.config.Settings` the first time the
-pipeline starts.  That is what makes the loop testable without hardware:
-tests pass fakes, production passes nothing.
+source, virtual-camera sink, segmenter, hand tracker, face tracker) is
+injectable through :class:`Pipeline`'s constructor; when a collaborator is
+*not* injected it is built lazily from :class:`zoomblur.config.Settings` the
+first time the pipeline starts.  That is what makes the loop testable
+without hardware: tests pass fakes, production passes nothing.
 
-The track stage is a side branch, not a link in the chain: its output goes
-only to the preview window, never into the frame the virtual camera sends
-on - see :mod:`zoomblur.hands` for why.
+The track and face stages are side branches, not links in the chain: their
+output goes to the preview window, and to the outgoing frame only when
+``augment_output`` is set - see :mod:`zoomblur.hands` and :mod:`zoomblur.faces` for
+why.
 
 Design contract
 ---------------
@@ -61,7 +63,7 @@ _FAILURE_LOG_INTERVAL: float = 2.0
 #: never delivers is unplugged, not blipping.
 _MAX_RECOVERIES: int = 3
 
-_STAGES: tuple[str, ...] = ("capture", "segment", "track", "blur", "send", "total")
+_STAGES: tuple[str, ...] = ("capture", "segment", "track", "face", "blur", "send", "total")
 
 
 class PipelineError(RuntimeError):
@@ -90,6 +92,7 @@ class StageTimings:
     capture: float = 0.0
     segment: float = 0.0
     track: float = 0.0
+    face: float = 0.0
     blur: float = 0.0
     send: float = 0.0
     total: float = 0.0
@@ -212,18 +215,19 @@ class Stats:
 
 
 class Pipeline:
-    """Owns the capture -> segment -> track -> blur -> send loop.
+    """Owns the capture -> segment -> track -> face -> blur -> send loop.
 
     Parameters
     ----------
     settings:
         Effective settings; a clamped copy is stored, the caller's object is
         never mutated.
-    source, sink, segmenter, hand_tracker:
+    source, sink, segmenter, hand_tracker, face_tracker:
         Optional collaborators.  The rule is "we close what we opened":
         anything the pipeline builds itself is closed by :meth:`close`; an
-        injected ``segmenter``/``hand_tracker`` is never opened and never
-        closed; an injected ``source``/``sink`` is opened by :meth:`start`
+        injected ``segmenter``/``hand_tracker``/``face_tracker`` is never
+        opened and never closed; an injected ``source``/``sink`` is opened by
+        :meth:`start`
         only if it does not already report ``is_open``, and is closed again
         only in that case.  Hand in an already-open collaborator (or one
         without ``open()``) and its lifetime stays entirely yours, so tests
@@ -243,6 +247,7 @@ class Pipeline:
         sink: Any | None = None,
         segmenter: Any | None = None,
         hand_tracker: Any | None = None,
+        face_tracker: Any | None = None,
         on_frame: Callable[[np.ndarray, StageTimings], Any] | None = None,
         debug_overlay: bool = False,
     ) -> None:
@@ -254,6 +259,7 @@ class Pipeline:
         self._sink = sink
         self._segmenter = segmenter
         self._hand_tracker = hand_tracker
+        self._face_tracker = face_tracker
         # Injected collaborators belong to the caller; we only close our own —
         # plus any injected source/sink that arrived closed and that start()
         # therefore had to open (see _release).
@@ -261,6 +267,7 @@ class Pipeline:
         self._owns_sink = sink is None
         self._owns_segmenter = segmenter is None
         self._owns_hand_tracker = hand_tracker is None
+        self._owns_face_tracker = face_tracker is None
         self._opened_source = False
         self._opened_sink = False
 
@@ -272,10 +279,20 @@ class Pipeline:
         #: an immutable tuple replaced by a single assignment, so a reader always
         #: sees one complete frame's worth of points.
         self._fingertips: tuple[Any, ...] = ()
+        self._person_mask: Any = None
         #: Throttle for tracker-failure logging.  Deliberately separate from
         #: _last_failure_log: tracker faults must not touch the frame-failure
         #: counter (see _track_quietly).
         self._last_track_log = 0.0
+        #: Pose from the most recent tracked frame, or ``None`` when no face
+        #: was found (or face tracking is off).  Read by the preview/overlay;
+        #: a single assignment, like _fingertips.
+        self._face_pose: Any | None = None
+        #: Throttle for face-tracker-failure logging.  Deliberately separate
+        #: from _last_failure_log, for the same reason as _last_track_log: a
+        #: face fault must not touch the frame-failure counter (see
+        #: _face_quietly).
+        self._last_face_log = 0.0
         #: The collaborators the caller injected, restored by _release() so a
         #: retry after a failure reuses them instead of silently constructing
         #: real hardware.
@@ -354,6 +371,15 @@ class Pipeline:
         return self._hand_tracker
 
     @property
+    def person_mask(self) -> Any:
+        """The segmenter's alpha for the most recent frame, or ``None``.
+
+        Published like :attr:`fingertips` and :attr:`face_pose` -- a plain
+        property, so ``on_frame``'s two-argument signature stays as it is.
+        """
+        return self._person_mask
+
+    @property
     def fingertips(self) -> tuple[Any, ...]:
         """Fingertips from the most recent tracked frame; ``()`` when idle.
 
@@ -361,6 +387,20 @@ class Pipeline:
         by a single assignment.
         """
         return self._fingertips
+
+    @property
+    def face_tracker(self) -> Any | None:
+        """The face tracker, once :meth:`start` has resolved it (or ``None``)."""
+        return self._face_tracker
+
+    @property
+    def face_pose(self) -> Any | None:
+        """Pose from the most recent tracked frame; ``None`` when idle or no face.
+
+        Safe to read from any thread: the value is swapped in by a single
+        assignment.
+        """
+        return self._face_pose
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
@@ -376,6 +416,7 @@ class Pipeline:
             self._ensure_post_processor(settings)
             self._ensure_segmenter(settings)
             self._ensure_hand_tracker(settings)
+            self._ensure_face_tracker(settings)
             self._ensure_source(settings)
             self._ensure_sink(settings)
         except BaseException as exc:
@@ -498,6 +539,24 @@ class Pipeline:
                 # Nobody is going to reach _drain_retired(); do it ourselves.
                 self._drain_retired()
 
+        # Unlike the hand tracker, nothing about the face tracker's
+        # construction is tunable -- gated on new.face_mask alone.
+        retrack_face = new.face_mask and not old.face_mask
+        if retrack_face and self._owns_face_tracker and self._started:
+            self._rebuild_face_tracker(new)
+        elif old.face_mask and not new.face_mask and self._owns_face_tracker:
+            # Toggling off retires the tracker (existing _retired hand-off,
+            # never closed inline: the loop thread may be inside track()
+            # right now) rather than closing it -- see _rebuild_face_tracker.
+            with self._lock:
+                old_face_tracker = self._face_tracker
+                self._face_tracker = None
+                if old_face_tracker is not None:
+                    self._retired.append(old_face_tracker)
+            if old_face_tracker is not None and not self._running:
+                # Nobody is going to reach _drain_retired(); do it ourselves.
+                self._drain_retired()
+
         return new
 
     # -- the loop -------------------------------------------------------
@@ -568,6 +627,31 @@ class Pipeline:
         return self._stats
 
     # -- one frame ------------------------------------------------------
+    def _augment_quietly(self, frame: np.ndarray, settings: Settings) -> np.ndarray:
+        """Draw the effects onto the outgoing frame; never let one stop the feed.
+
+        Unmirrored, unlike the preview: a virtual camera sends the real
+        orientation and the conferencing app mirrors your self-view itself.
+
+        This is the one place the preview-only rule is deliberately suspended
+        (see the module docstring).  It stays opt-in, and it stays guarded --
+        during a meeting a drawing bug must cost an effect, not the video.
+        """
+        try:
+            from zoomblur import overlay  # noqa: PLC0415 - optional at import time
+
+            return overlay.augment(
+                frame,
+                settings,
+                fingertips=self.fingertips,
+                face_pose=self.face_pose,
+                person_mask=self.person_mask,
+                mirrored=False,
+            )
+        except Exception:  # noqa: BLE001 - a broken overlay must not stall the feed
+            logger.debug("Outgoing augmentation failed", exc_info=True)
+            return frame
+
     def _stamp(self, frame: np.ndarray, settings: Settings) -> np.ndarray:
         """Burn live state into the frame that goes OUT to the virtual camera.
 
@@ -651,6 +735,7 @@ class Pipeline:
             post = self._post
             segmenter = self._segmenter
             tracker = self._hand_tracker
+            face_tracker = self._face_tracker
         source = self._source
         sink = self._sink
         if source is None or sink is None:  # pragma: no cover - start() guarantees these
@@ -664,11 +749,13 @@ class Pipeline:
         blur_wanted = bool(settings.blur_enabled) and settings.blur_strength > 0
         mask: np.ndarray | None = None
         t_segment = t_capture
-        if blur_wanted and segmenter is not None:
+        # The portal needs the person mask even with blur off.
+        if (blur_wanted or settings.portal_scene) and segmenter is not None:
             raw = self._raw_mask(segmenter, frame, post is not None)
             height, width = frame.shape[:2]
             mask = post.process(raw, (width, height)) if post is not None else raw
             t_segment = time.perf_counter()
+        self._person_mask = mask
 
         # Tracking reads the sharp captured frame and never writes to it, which
         # is what keeps the outgoing feed clean by construction.  It is
@@ -682,6 +769,14 @@ class Pipeline:
         if settings.hand_tracking and tracker is not None:
             self._fingertips = self._track_quietly(tracker, frame.copy())
             t_track = time.perf_counter()
+
+        # Face tracking is the same side branch as hand tracking above: it
+        # reads the sharp captured frame, never writes to it, and runs
+        # independently of blur_enabled.
+        t_face = t_track
+        if settings.face_mask and face_tracker is not None:
+            self._face_pose = self._face_quietly(face_tracker, frame.copy())
+            t_face = time.perf_counter()
 
         if mask is not None:
             output = self._effects().process_frame(
@@ -699,7 +794,17 @@ class Pipeline:
         # process" from "the preview is". The copy also keeps putText out of
         # CameraSource's reusable capture buffer, which `output` aliases when
         # blur is off.
-        outgoing = self._stamp(output.copy(), settings) if self.debug_overlay else output
+        # Augmentation time is folded into the "blur" stage rather than given
+        # its own: three copies of _STAGES would have to agree, and `total`
+        # already carries the cost.  Worth knowing when reading a slow frame.
+        if settings.augment_output:
+            outgoing = self._augment_quietly(output.copy(), settings)
+        else:
+            outgoing = output
+        if self.debug_overlay:
+            outgoing = self._stamp(
+                outgoing if outgoing is not output else output.copy(), settings
+            )
         t_blur = time.perf_counter()
 
         sink.send(outgoing)
@@ -713,7 +818,8 @@ class Pipeline:
             capture=(t_capture - t_start) * 1000.0,
             segment=(t_segment - t_capture) * 1000.0,
             track=(t_track - t_segment) * 1000.0,
-            blur=(t_blur - t_track) * 1000.0,
+            face=(t_face - t_track) * 1000.0,
+            blur=(t_blur - t_face) * 1000.0,
             send=(t_send - t_blur) * 1000.0,
             total=(t_send - t_start) * 1000.0,
         )
@@ -784,6 +890,26 @@ class Pipeline:
                 logger.exception("Hand tracking failed; keeping the previous fingertips")
             return self._fingertips
         return tuple(result) if result else ()
+
+    def _face_quietly(self, face_tracker: Any, frame: np.ndarray) -> Any | None:
+        """Run the face tracker; a failure degrades to 'no new pose', never a stop.
+
+        This deliberately does **not** go through :meth:`_log_frame_failure`.
+        That path drives the ``_MAX_CONSECUTIVE_FAILURES`` counter, so a face
+        tracker that failed on every frame would abort the pipeline after 60
+        frames — the exact opposite of the rule that a face-tracking fault
+        must never stop the camera.  Losing the mask is acceptable; dropping
+        the meeting is not.
+        """
+        try:
+            result = face_tracker.track(frame)
+        except Exception:  # noqa: BLE001 - a tracker bug must not stop the camera
+            now = time.monotonic()
+            if now - self._last_face_log >= _FAILURE_LOG_INTERVAL:
+                self._last_face_log = now
+                logger.exception("Face tracking failed; keeping the previous pose")
+            return self._face_pose
+        return result
 
     def _sleep_until_next_frame(self) -> None:
         """Let the sink pace us; a sink without pacing simply does nothing."""
@@ -923,6 +1049,32 @@ class Pipeline:
             settings.hand_confidence,
         )
 
+    def _ensure_face_tracker(self, settings: Settings) -> None:
+        """Build a face tracker only when face masking is actually on.
+
+        Loading the landmarker costs real time and memory, so a session that
+        never enables it never pays for it.
+        """
+        if self._face_tracker is not None or not settings.face_mask:
+            return
+        self._rebuild_face_tracker(settings)
+
+    def _rebuild_face_tracker(self, settings: Settings) -> None:
+        """Build a face tracker; never raises (see create_face_tracker)."""
+        from zoomblur.faces import create_face_tracker  # noqa: PLC0415
+
+        new = create_face_tracker("auto")
+        with self._lock:
+            old = self._face_tracker if self._owns_face_tracker else None
+            self._face_tracker = new
+            self._owns_face_tracker = True
+            if old is not None and old is not new:
+                self._retired.append(old)
+        if old is not None and old is not new and not self._running:
+            # Nobody is going to reach _drain_retired(); do it ourselves.
+            self._drain_retired()
+        logger.debug("Face tracker rebuilt (backend=%s)", getattr(new, "name", type(new).__name__))
+
     def _ensure_source(self, settings: Settings) -> None:
         if self._source is not None:
             # Symmetry with _ensure_sink: an injected collaborator that offers
@@ -1048,9 +1200,12 @@ class Pipeline:
         if self._hand_tracker is not None and self._owns_hand_tracker:
             self._close_quietly(self._hand_tracker, "hand tracker")
             self._hand_tracker = None
-        # Deliberately not reset: fingertips are a "last known" reading, like
-        # frames_processed, that a UI may still want after the camera stops -
-        # see test_fingertips_are_published_on_the_pipeline.
+        if self._face_tracker is not None and self._owns_face_tracker:
+            self._close_quietly(self._face_tracker, "face tracker")
+            self._face_tracker = None
+        # Deliberately not reset: fingertips/face_pose are a "last known"
+        # reading, like frames_processed, that a UI may still want after the
+        # camera stops - see test_fingertips_are_published_on_the_pipeline.
         post = self._post
         if post is not None:
             reset = getattr(post, "reset", None)

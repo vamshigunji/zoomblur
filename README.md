@@ -163,6 +163,8 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `--backend B` | `auto`, `mediapipe`, `onnx`, `none` | Segmentation backend. `auto` walks mediapipe → onnx → none. |
 | `--track-hands` / `--no-track-hands` | — | Track thumb + index fingertips and show them in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-track-hands`. |
 | `--max-hands N` | 1–4 | How many hands to track at once (default: 2). |
+| `--face-mask` / `--no-face-mask` | — | Warp a mask onto your tracked face and show it in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-face-mask`. |
+| `--face-mask-image PATH` | path | PNG (with alpha) to use as the mask instead of the built-in drawn placeholder. |
 | `--no-preview` | — | Do not open the local preview window (stop with Ctrl-C). |
 | `--dry-run` | — | Run the whole pipeline but discard frames instead of publishing them. Needs no virtual-camera backend. |
 | `--config PATH` | path | Config file to read and write instead of the default. |
@@ -183,16 +185,17 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `+` or `=` | Increase blur strength by 5. |
 | `-` or `_` | Decrease blur strength by 5. |
 | `t` / `T` | Toggle fingertip tracking on/off. |
+| `f` / `F` | Toggle the face mask on/off. |
 | `s` / `S` | Save the current settings to the config file. |
 | `h` / `H` | Toggle the HUD overlay. |
 | **"Blur" trackbar** | Drag to set strength 0–100 live. |
 | Window close button | Quit. |
 
-The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `trk` / `blur` / `send`), the blur state and strength, and the active segmentation backend. The preview is mirrored by default (it is a mirror, not the outgoing feed — what Zoom sees is un-mirrored); set `mirror_preview` to `false` in the config to turn that off.
+The HUD shows measured fps, per-stage milliseconds (`cap` / `seg` / `trk` / `fac` / `blur` / `send`), the blur state and strength, and the active segmentation backend. The preview is mirrored by default (it is a mirror, not the outgoing feed — what Zoom sees is un-mirrored); set `mirror_preview` to `false` in the config to turn that off.
 
 ### Fingertip tracking
 
-`--track-hands` tracks the **thumb and index fingertip** of each detected hand and draws a colour-coded dot on each in the preview window, up to `--max-hands` hands (default 2, 1–4). Each hand is also drawn with its own thumb-to-index span, fading from the thumb's red to the index's orange. When two hands are visible, they are additionally joined thumb-to-thumb and index-to-index in those same colours, closing a quadrilateral — and that quadrilateral is filled solid white, so your two hands frame a blank panel that tracks them as they move. Everything outside the panel is left exactly as it was. It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
+`--track-hands` tracks the **thumb and index fingertip** of each detected hand and draws a colour-coded dot on each in the preview window, up to `--max-hands` hands (default 2, 1–4). Each hand is also drawn with its own thumb-to-index span, fading from the thumb's red to the index's orange. When two hands are visible, they are additionally joined thumb-to-thumb and index-to-index in those same colours, closing a quadrilateral. That quadrilateral is the **window**: with `--face-mask` on, the face mask is drawn only inside it, so the augmentation appears where your hands frame it and nowhere else. No window — fewer than two hands, or a fingertip the tracker cannot place — means no mask at all. It is preview-only: the dots are drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees them. Toggle it live with the `t` key, or persist it with `--track-hands` / `--no-track-hands` (same on/off/leave-as-is convention as `--blur`).
 
 It needs both mediapipe and a hand landmark model on disk:
 
@@ -202,6 +205,21 @@ curl -L -o ~/.cache/zoomblur/hand_landmarker.task \
 ```
 
 `setup.sh` / `setup.ps1` fetch this automatically, the same way they fetch the segmentation model. If the model is missing, or this build of mediapipe can't run the hand graph at all, `--track-hands` shows no dots at all — it never fakes any. Run `zoomblur --check` to see which case you're in.
+
+### Face mask
+
+`--face-mask` tracks your head pose (position, rotation) and warps a mask image onto your face in the preview window, so it turns and tilts with your head instead of sliding across it flat. It is preview-only, exactly like fingertip tracking above: the mask is drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees it. Toggle it live with the `f` key, or persist it with `--face-mask` / `--no-face-mask` (same on/off/leave-as-is convention as `--blur` and `--track-hands`).
+
+The shipped default is not third-party artwork — it's a small domino-style mask drawn in code (a dark oval with eye holes) so the feature works and is testable with nothing on disk. Point `--face-mask-image PATH` at your own PNG (with an alpha channel; a plain BGR image gets treated as fully opaque) to wear that instead — a plain, unreadable, or wrong-format file falls back to the placeholder with a logged warning rather than stopping the camera.
+
+It needs both mediapipe and a face landmark model on disk:
+
+```
+curl -L -o ~/.cache/zoomblur/face_landmarker.task \
+  https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+```
+
+`setup.sh` / `setup.ps1` fetch this automatically, the same way they fetch the segmentation and hand models. If the model is missing, or this build of mediapipe can't run the face graph at all, `--face-mask` shows no mask at all — it never fakes one. Run `zoomblur --check` to see which case you're in.
 
 ---
 
