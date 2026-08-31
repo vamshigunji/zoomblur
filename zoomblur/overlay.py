@@ -50,6 +50,7 @@ __all__ = [
     "window_quad",
     "draw_face_mask",
     "draw_face_mask_3d",
+    "front_facing",
     "MASK_FORWARD_OFFSET",
 ]
 
@@ -367,10 +368,12 @@ def draw_portal(
 #: nothing to measure.
 _DEFAULT_FIT: Final[tuple[float, float, float]] = (0.5, 0.42, 1.0)
 
-#: Head breadth as a multiple of the canonical outer-eye-corner span (86.6mm).
-#: ~150mm over ~86.6mm: a cowl covers the whole head, ears included, so this
-#: is head breadth rather than the narrower cheekbone width.
-HEAD_WIDTH_RATIO: Final[float] = 1.7
+#: Artwork width as a multiple of the canonical outer-eye-corner span (86.6mm).
+#: Head breadth is ~150mm, and a cowl is worn *over* a head rather than painted
+#: on one -- roughly 10mm of material each side -- so the artwork spans ~170mm.
+#: 170 / 86.6 ~= 2.0.  At 1.7 the mask measured 0.98x the face's own width and
+#: sat inside the hairline instead of covering the skull.
+HEAD_WIDTH_RATIO: Final[float] = 2.0
 
 
 def mask_fit(mask_rgba: np.ndarray) -> tuple[float, float, float]:
@@ -422,10 +425,17 @@ def mask_fit(mask_rgba: np.ndarray) -> tuple[float, float, float]:
     return ((cx1 + cx2) / 2.0 / mask_w, eye_row / mask_h, head_width / mask_w)
 
 
-#: Fraction past the artwork's edge the skirt ring sits, so interpolation at
-#: the boundary has something to sample and the last row of pixels is not
-#: clipped.
+#: Fraction past the artwork's edge the outermost skirt ring sits, so
+#: interpolation at the boundary has something to sample and the last row of
+#: pixels is not clipped.
 _SKIRT_MARGIN: Final[float] = 1.02
+
+#: Rings bridging the face silhouette to the artwork's edge.  One ring is
+#: enough to *cover* the artwork but not to carry it: the triangles spanning
+#: face-to-edge become long and thin, and on a turned head they shear, tearing
+#: visible streaks down the sides of the mask.  Intermediate rings keep each
+#: triangle compact so the deformation is spread instead of concentrated.
+_SKIRT_RINGS: Final[int] = 3
 
 
 def _window_mask(quad: np.ndarray, x0: int, y0: int, roi_w: int, roi_h: int) -> np.ndarray:
@@ -468,34 +478,44 @@ def _mask_plane(mask_rgba: np.ndarray, scale: float) -> tuple[float, float, floa
 
 
 @lru_cache(maxsize=1)
-def _warp_triangles() -> tuple[np.ndarray, int, int]:
-    """``(triangles, face_count, ring_size)`` for the face mesh plus one skirt ring.
+def _warp_triangles() -> tuple[np.ndarray, int, int, int]:
+    """``(triangles, face_count, ring_size, mesh_triangles)`` for face + skirt.
+
+    ``mesh_triangles`` is how many leading rows of ``triangles`` belong to the
+    face mesh; the rest are the skirt, which lies flat on the mask plane and so
+    is never back-facing.
 
     The canonical mesh covers the face and stops, so artwork reaching past it
-    (a cowl's crown, ears, jaw) has no mesh to ride on.  One ring of vertices
-    carries that outer artwork rigidly; the triangle list bridging the mesh's
-    silhouette to that ring never changes, so it is built once here while the
-    ring's *positions* are computed per draw from the artwork's own extent.
+    (a cowl's crown, ears, jaw) has no mesh to ride on.  Rings of vertices
+    carry that outer artwork rigidly; the triangle list bridging the mesh's
+    silhouette outward never changes, so it is built once here while the
+    rings' *positions* are computed per draw from the artwork's own extent.
     """
     from zoomblur.faces import canonical_face_mesh  # noqa: PLC0415
 
     _verts, tris, loop = canonical_face_mesh()
     face_count, ring_size = len(_verts), len(loop)
     strips = []
-    for i in range(ring_size):
-        j = (i + 1) % ring_size
-        # Two triangles bridging silhouette edge i->j to the ring.
-        strips.append((loop[i], loop[j], face_count + i))
-        strips.append((loop[j], face_count + j, face_count + i))
+    previous = loop.tolist()
+    for ring in range(_SKIRT_RINGS):
+        base = face_count + ring * ring_size
+        current = [base + i for i in range(ring_size)]
+        for i in range(ring_size):
+            j = (i + 1) % ring_size
+            # Two triangles bridging the previous loop's edge i->j to this ring.
+            strips.append((previous[i], previous[j], current[i]))
+            strips.append((previous[j], current[j], current[i]))
+        previous = current
     return (
         np.vstack([tris, np.array(strips, dtype=np.int32)]),
         face_count,
         ring_size,
+        len(tris),
     )
 
 
 def _skirt_ring(x_left: float, y_top: float, plane_w: float, plane_h: float) -> np.ndarray:
-    """Ring vertices on the artwork's own boundary, one per silhouette vertex.
+    """Skirt vertices between the face silhouette and the artwork's boundary.
 
     Each silhouette vertex is pushed straight out from the face centre until it
     reaches the edge of the artwork rectangle, so the skirt encloses exactly
@@ -525,10 +545,34 @@ def _skirt_ring(x_left: float, y_top: float, plane_w: float, plane_h: float) -> 
     reach = np.nanmin(np.where(np.isfinite([tx, ty]), [tx, ty], np.inf), axis=0)
     reach = np.maximum(reach, 1.0) * _SKIRT_MARGIN
 
-    ring = np.empty((len(loop), 3), dtype=np.float64)
-    ring[:, :2] = centre[:2] + direction * reach[:, None]
-    ring[:, 2] = plane_z
-    return ring
+    # Step out to the artwork's edge in even stages rather than one jump, so
+    # no triangle has to absorb the whole face-to-edge deformation.
+    rings = np.empty((_SKIRT_RINGS * len(loop), 3), dtype=np.float64)
+    for k in range(_SKIRT_RINGS):
+        fraction = (k + 1) / _SKIRT_RINGS
+        stepped = 1.0 + (reach - 1.0) * fraction
+        block = rings[k * len(loop) : (k + 1) * len(loop)]
+        block[:, :2] = centre[:2] + direction * stepped[:, None]
+        block[:, 2] = plane_z
+    return rings
+
+
+def front_facing(points: np.ndarray, triangles: np.ndarray, *,
+                 mirrored: bool = False) -> np.ndarray:
+    """The subset of ``triangles`` facing the camera once projected.
+
+    Turn your head and the far side of the mesh wraps into view; its triangles
+    project onto the near side and, drawn in index order, paint over it -- a
+    solid slab with a seam down the middle.  A triangle facing away has its
+    projected winding reversed, which is the whole test.  Mirroring flips every
+    winding, so the expected sign flips with it.
+    """
+    corners = points[triangles]
+    winding = (
+        (corners[:, 1, 0] - corners[:, 0, 0]) * (corners[:, 2, 1] - corners[:, 0, 1])
+        - (corners[:, 2, 0] - corners[:, 0, 0]) * (corners[:, 1, 1] - corners[:, 0, 1])
+    )
+    return triangles[winding < 0 if mirrored else winding > 0]
 
 
 def draw_face_mask_3d(
@@ -562,7 +606,7 @@ def draw_face_mask_3d(
     from zoomblur.faces import _camera_matrix, canonical_face_mesh  # noqa: PLC0415
 
     height, width = canvas.shape[:2]
-    tris, face_count, _ring_size = _warp_triangles()
+    tris, face_count, _ring_size, mesh_triangles = _warp_triangles()
     if len(mesh) < face_count:
         return draw_face_mask(
             canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale
@@ -605,6 +649,19 @@ def draw_face_mask_3d(
         return canvas
     roi_w, roi_h = x1 - x0, y1 - y0
     target -= (x0, y0)
+
+    # Back-face culling.  Turn your head and the far side of the mesh wraps
+    # around into view; its triangles project onto the near side and, drawn in
+    # index order, paint over it -- a solid slab with a seam down the middle
+    # and the eye holes filled in.  A triangle facing away has its projected
+    # winding reversed, which is the whole test.  Mirroring flips every
+    # winding, so the expected sign flips with it.
+    # Only the face mesh is culled: the skirt lies flat on the mask plane, so
+    # culling it by winding would throw away the whole outside of the artwork.
+    tris = np.vstack([
+        front_facing(target, tris[:mesh_triangles], mirrored=mirrored),
+        tris[mesh_triangles:],
+    ])
 
     warped = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
     patch_mask = np.empty((roi_h, roi_w), dtype=np.uint8)

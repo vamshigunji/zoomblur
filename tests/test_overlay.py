@@ -775,7 +775,9 @@ def test_the_mask_is_as_wide_as_the_head() -> None:
     # Independent physical numbers, NOT HEAD_WIDTH_RATIO: importing the
     # constant that decides the sizing moves both sides of the assertion
     # together, so the mask could render at hat size and still pass.
-    head_breadth_mm = 150.0
+    # A mask is worn over a head, not painted on one: ~150mm of head plus
+    # ~10mm of material each side.
+    head_breadth_mm = 170.0
     eye_corner_span_mm = 86.6
 
     width, height = 640, 480
@@ -791,7 +793,7 @@ def test_the_mask_is_as_wide_as_the_head() -> None:
     px_per_mm = float(np.linalg.norm(eyes[1] - eyes[0])) / eye_corner_span_mm
     expected = head_breadth_mm * px_per_mm
     assert drawn_width == pytest.approx(expected, rel=0.05), (
-        f"mask is {drawn_width:.0f}px wide, a {head_breadth_mm:.0f}mm head is "
+        f"mask is {drawn_width:.0f}px wide, a {head_breadth_mm:.0f}mm cowl is "
         f"{expected:.0f}px ({drawn_width / expected:.2f}x)"
     )
 
@@ -1020,3 +1022,36 @@ def test_the_3d_warp_survives_a_mask_larger_than_the_frame() -> None:
     draw_face_mask_3d(canvas, pose, _eyed_mask(), quad=_full_window(width, height),
                       scale=6.0)
     assert (canvas != 90).any(), "nothing drawn"
+
+
+def test_triangles_facing_away_are_culled() -> None:
+    """Back-face culling, tested where it can actually be observed.
+
+    An end-to-end version of this was tried and deleted: on a synthetic mesh
+    the skirt covers the same region the culled triangles would, so the render
+    is unchanged and the test passed with culling removed.  The winding filter
+    itself is testable, so that is what is tested.
+
+    That culling must not reach the skirt is already covered -- culling
+    everything fails
+    :func:`test_the_3d_warp_covers_the_same_artwork_as_the_flat_one` at every
+    scale, because the outside of the artwork vanishes.
+    """
+    from zoomblur.overlay import front_facing
+
+    points = np.array([(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)],
+                      dtype=np.float32)
+    clockwise = np.array([[0, 1, 2]], dtype=np.int32)         # one winding
+    anticlockwise = np.array([[0, 2, 1]], dtype=np.int32)     # the other
+    both = np.vstack([clockwise, anticlockwise])
+
+    kept = front_facing(points, both)
+    assert len(kept) == 1, f"expected one facing triangle, kept {len(kept)}"
+
+    # Mirroring the canvas reverses every winding, so the survivor swaps.
+    kept_mirrored = front_facing(points, both, mirrored=True)
+    assert len(kept_mirrored) == 1
+    assert not np.array_equal(kept, kept_mirrored), (
+        "mirroring must flip which winding counts as front-facing, or the "
+        "mask culls exactly the triangles it should keep in a mirrored preview"
+    )
