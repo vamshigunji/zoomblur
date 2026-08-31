@@ -133,7 +133,6 @@ class FacePose:
     rotation: tuple[float, float, float]
     translation: tuple[float, float, float]
     anchors: tuple[tuple[float, float], ...]
-    score: float = 0.0
 
 
 class FaceTracker(Protocol):
@@ -320,7 +319,6 @@ class MediaPipeFaceTracker:
             rotation=tuple(float(v) for v in rvec.reshape(3)),
             translation=tuple(float(v) for v in tvec.reshape(3)),
             anchors=tuple((float(x), float(y)) for x, y in image_points),
-            score=1.0,
         )
 
     def _downscaled(self, frame_bgr: np.ndarray) -> np.ndarray:

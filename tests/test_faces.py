@@ -24,9 +24,9 @@ from zoomblur.faces import (
 
 def test_facepose_is_frozen() -> None:
     pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 500.0),
-                    anchors=((0.5, 0.5),) * 6, score=1.0)
+                    anchors=((0.5, 0.5),) * 6)
     with pytest.raises(dataclasses.FrozenInstanceError):
-        pose.score = 0.1  # type: ignore[misc]
+        pose.rotation = (1.0, 0.0, 0.0)  # type: ignore[misc]
 
 
 def test_anchor_landmarks_and_model_points_line_up() -> None:

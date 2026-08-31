@@ -374,14 +374,14 @@ def _front_pose():
     from zoomblur.faces import FacePose
 
     return FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 600.0),
-                    anchors=((0.0, 0.0),) * 6, score=1.0)
+                    anchors=((0.0, 0.0),) * 6)
 
 
 def _yawed_pose():
     from zoomblur.faces import FacePose
 
     return FacePose(rotation=(0.0, 0.6, 0.0), translation=(0.0, 0.0, 600.0),
-                    anchors=((0.0, 0.0),) * 6, score=1.0)
+                    anchors=((0.0, 0.0),) * 6)
 
 
 def test_the_mask_is_drawn_onto_the_canvas() -> None:
@@ -451,7 +451,7 @@ def test_a_degenerate_pose_draws_nothing() -> None:
     from zoomblur.overlay import draw_face_mask, load_mask_rgba
 
     degenerate_pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 14.0),
-                                anchors=((0.0, 0.0),) * 6, score=1.0)
+                                anchors=((0.0, 0.0),) * 6)
     canvas = _grey(640, 480)
     before = canvas.copy()
     draw_face_mask(canvas, degenerate_pose, load_mask_rgba(None), quad=_full_window())
@@ -483,7 +483,7 @@ def test_the_mirrored_mask_lands_on_the_opposite_side_of_the_midline() -> None:
     # Translated 200mm off-centre (well past the mask's own ~120mm half-width)
     # so the whole mask sits clearly to one side of the frame.
     offset_pose = FacePose(rotation=(0.0, 0.0, 0.0), translation=(200.0, 0.0, 600.0),
-                            anchors=((0.0, 0.0),) * 6, score=1.0)
+                            anchors=((0.0, 0.0),) * 6)
     width, height = 640, 480
 
     def _centroid_x(mirrored: bool) -> float:
@@ -565,7 +565,7 @@ def test_nothing_is_drawn_outside_the_window() -> None:
     from zoomblur.faces import FacePose
 
     close = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 120.0),
-                     anchors=((0.0, 0.0),) * 6, score=1.0)
+                     anchors=((0.0, 0.0),) * 6)
     draw_face_mask(canvas, close, load_mask_rgba(None), quad=quad)
 
     changed = np.argwhere((canvas != 90).any(axis=2))

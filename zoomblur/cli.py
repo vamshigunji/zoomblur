@@ -496,6 +496,50 @@ def _face_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
     return []
 
 
+def _report_tracker_backend(
+    label: str,
+    available_fn: Callable[..., Sequence[str]],
+    find_model_fn: Callable[[], "pathlib.Path | None"],
+    is_safe_fn: Callable[["pathlib.Path"], bool],
+    hint_fn: Callable[[bool, "pathlib.Path | None", bool], list[str]],
+) -> None:
+    """Print one ``--check`` section: backend list, then why if it's empty.
+
+    Shared by the "hand tracking" and "face mask" sections, which were a
+    mechanical copy of each other -- same probe-then-drill-down shape, only
+    the imported names differed.
+
+    ``available_fn`` is always called with ``deep=True``: the cheap default
+    only checks that mediapipe is importable and a model file is on disk,
+    which is not enough here. On some builds MediaPipe's native graph
+    LOG(FATAL)-aborts the whole process the moment it runs -- uncatchable
+    from Python -- so this runs the cached out-of-process probe instead.
+    ``--check`` exists to prevent a confused debugging session, and
+    advertising a backend that would kill the app is the worst thing it
+    could report.
+    """
+    import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+
+    _out(label)
+    try:
+        backends = list(available_fn(deep=True))
+    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
+        logger.debug("%s available_*_backends() failed", label, exc_info=True)
+        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
+    else:
+        _out(f"  backends    : {', '.join(backends)}")
+        if "mediapipe" not in backends:
+            try:
+                installed = importlib.util.find_spec("mediapipe") is not None
+            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
+                installed = False
+            model = find_model_fn() if installed else None
+            safe = is_safe_fn(model) if installed and model is not None else False
+            for line in hint_fn(installed, model, safe):
+                _out(f"  {line}")
+    _out("")
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -548,67 +592,24 @@ def _cmd_check() -> int:
             _out(f"  {line}")
     _out("")
 
-    _out("hand tracking")
-    try:
-        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
+    from zoomblur.faces import (  # noqa: PLC0415 - deferred like the rest of this command
+        available_face_backends,
+        face_tracking_is_safe,
+        find_face_model,
+    )
+    from zoomblur.hands import (  # noqa: PLC0415
+        available_hand_backends,
+        find_hand_model,
+        mediapipe_hands_is_safe,
+    )
 
-        from zoomblur.hands import available_hand_backends  # noqa: PLC0415
-
-        # deep=True: the cheap default only checks that mediapipe is importable
-        # and a model file is on disk, which is not enough here. On some builds
-        # MediaPipe's hand graph LOG(FATAL)-aborts the whole process the moment
-        # it runs - uncatchable from Python - so this runs the cached
-        # out-of-process probe instead. --check exists to prevent a confused
-        # debugging session, and advertising a backend that would kill the app
-        # is the worst thing it could report.
-        hand_backends = list(available_hand_backends(deep=True))
-    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
-        logger.debug("available_hand_backends() failed", exc_info=True)
-        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
-    else:
-        _out(f"  backends    : {', '.join(hand_backends)}")
-        if "mediapipe" not in hand_backends:
-            from zoomblur.hands import find_hand_model, mediapipe_hands_is_safe  # noqa: PLC0415
-
-            try:
-                installed = importlib.util.find_spec("mediapipe") is not None
-            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
-                installed = False
-            model = find_hand_model() if installed else None
-            safe = mediapipe_hands_is_safe(model) if installed and model is not None else False
-            for line in _hand_hint(installed, model, safe):
-                _out(f"  {line}")
-    _out("")
-
-    _out("face mask")
-    try:
-        import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
-
-        from zoomblur.faces import available_face_backends  # noqa: PLC0415
-
-        # deep=True: same reason as hand tracking above -- the cheap default
-        # only checks that mediapipe is importable and a model file is on
-        # disk, which is not enough here. A build whose face graph
-        # LOG(FATAL)-aborts the process needs the cached out-of-process probe
-        # instead, or --check would advertise a backend that kills the app.
-        face_backends = list(available_face_backends(deep=True))
-    except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
-        logger.debug("available_face_backends() failed", exc_info=True)
-        _out(f"  backends    : unknown ({type(exc).__name__}: {exc})")
-    else:
-        _out(f"  backends    : {', '.join(face_backends)}")
-        if "mediapipe" not in face_backends:
-            from zoomblur.faces import face_tracking_is_safe, find_face_model  # noqa: PLC0415
-
-            try:
-                installed = importlib.util.find_spec("mediapipe") is not None
-            except (ImportError, ValueError):  # pragma: no cover - broken/namespace package
-                installed = False
-            model = find_face_model() if installed else None
-            safe = face_tracking_is_safe(model) if installed and model is not None else False
-            for line in _face_hint(installed, model, safe):
-                _out(f"  {line}")
-    _out("")
+    _report_tracker_backend(
+        "hand tracking", available_hand_backends, find_hand_model, mediapipe_hands_is_safe,
+        _hand_hint,
+    )
+    _report_tracker_backend(
+        "face mask", available_face_backends, find_face_model, face_tracking_is_safe, _face_hint,
+    )
 
     if available:
         _out("Ready. Start streaming with:")
