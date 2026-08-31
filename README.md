@@ -394,4 +394,12 @@ Anything unexpected: re-run with `-vv` for a full debug log, including the trace
 
 ## License
 
-MIT.
+MIT — see [LICENSE](LICENSE).
+
+Two things in this repository are not ZoomBlur's to license, and are listed in
+[NOTICE](NOTICE): the bundled face mesh (`zoomblur/data/canonical_face.npz`) is
+a modified derivative of MediaPipe's canonical face model, Apache 2.0, whose
+text is included as [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0); and the two
+`--batman-mode` images depict a character owned by DC Comics / Warner Bros.,
+included for personal and demonstrative use. Replace them before any commercial
+use — nothing in the code depends on what they contain.

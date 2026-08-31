@@ -1,0 +1,53 @@
+ZoomBlur
+Copyright (c) 2026 ZoomBlur contributors
+
+ZoomBlur itself is MIT licensed; see LICENSE.
+
+This distribution also contains material from third parties, listed below.
+
+
+--------------------------------------------------------------------------------
+MediaPipe canonical face model  ->  zoomblur/data/canonical_face.npz
+--------------------------------------------------------------------------------
+
+Copyright 2019-2024 The MediaPipe Authors / Google LLC
+Licensed under the Apache License, Version 2.0. A copy of that license is
+included in this distribution as LICENSE-APACHE-2.0, and is also available at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Source: mediapipe/modules/face_geometry/data/canonical_face_model.obj
+        https://github.com/google-ai-edge/mediapipe
+
+This file is a MODIFIED derivative of that model. As required by section 4(b)
+of the Apache License, the changes are:
+
+  * Converted from Wavefront OBJ to a compressed NumPy archive (.npz).
+  * Vertices uniformly scaled so the outer eye corners (landmarks 33 and 263)
+    span exactly 86.6 mm, and translated so the nose tip (landmark 1) is at
+    the origin. Vertex order, triangle indices and topology are unchanged.
+  * Texture coordinates (vt) dropped -- ZoomBlur derives its own mapping from
+    the artwork rather than using the canonical UV layout.
+  * An added "boundary" array: the ordered loop of silhouette vertex indices,
+    computed from the model's own triangles (edges belonging to exactly one
+    triangle), stored alongside the vertices for convenience.
+
+The face, hand and segmentation MODELS that ZoomBlur uses at runtime
+(face_landmarker.task, hand_landmarker.task, selfie_segmenter.tflite) are also
+MediaPipe assets under the same license. They are NOT redistributed here --
+setup.sh and setup.ps1 download them to a local cache at install time.
+
+
+--------------------------------------------------------------------------------
+Bundled artwork  ->  zoomblur/data/batman/cowl.png, zoomblur/data/batman/gotham.jpg
+--------------------------------------------------------------------------------
+
+These two images were produced with a generative image model and ship with the
+package so that `--batman-mode` works from a clean clone.
+
+They depict a costume and setting associated with a character owned by DC
+Comics / Warner Bros. Entertainment. ZoomBlur claims no affiliation with,
+endorsement by, or rights in that property. The images are included for
+personal and demonstrative use of this software. If you intend to distribute
+or use ZoomBlur commercially, replace them: nothing in the code depends on
+their content, only on the two paths in zoomblur/cli.py's `_PRESETS`.
