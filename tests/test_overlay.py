@@ -231,56 +231,11 @@ def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# within-hand thumb -> index span
-# --------------------------------------------------------------------------- #
-def test_each_hand_is_joined_thumb_to_index_independently() -> None:
-    """Each hand's own span, so one hand is enough to get one -- unlike the
-    cross-hand spans, both endpoints are on the same hand."""
-    canvas = _blank()
-    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4)
-
-    assert canvas[20, 50].any(), "no thumb-to-index span on a single hand"
-
-
-def test_both_hands_get_their_own_span() -> None:
-    """Two hands must produce two separate spans, not one line between them."""
-    canvas = _blank()
-    hands = (_hand((0.1, 0.1), (0.4, 0.1)), _hand((0.6, 0.9), (0.9, 0.9)))
-    draw_fingertips(canvas, hands, radius=3)
-
-    assert canvas[10, 25].any(), "first hand's span missing"
-    assert canvas[89, 74].any(), "second hand's span missing"
-
-
-def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
-    """The gradient is the whole point: the line should read as belonging to
-    both dots it joins. Thumb red and index orange differ only in green
-    (80 -> 200), so green rising along the span is the signal.
-    """
-    canvas = _blank()
-    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4, thickness=3)
-
-    near_thumb = int(canvas[20, 28][1])
-    near_index = int(canvas[20, 71][1])
-    assert near_thumb < near_index, (
-        f"span is not fading thumb->index (green {near_thumb} -> {near_index})"
-    )
-    # And it really is spanning the two tip colours, not some third hue.
-    assert TIP_COLORS[0][1] <= near_thumb <= TIP_COLORS[1][1]
-    assert TIP_COLORS[0][1] <= near_index <= TIP_COLORS[1][1]
-
-
-# --------------------------------------------------------------------------- #
-# the framed panel
+# the face mask
 # --------------------------------------------------------------------------- #
 def _grey(width: int = 100, height: int = 100, value: int = 90) -> np.ndarray:
     """A non-black canvas, so 'left unchanged' is a meaningful assertion."""
     return np.full((height, width, 3), value, dtype=np.uint8)
-
-
-def _square_hands() -> tuple[Fingertips, ...]:
-    """Two hands whose four tips bound an axis-aligned square, px (20,20)-(79,79)."""
-    return (_hand((0.2, 0.2), (0.2, 0.8)), _hand((0.8, 0.2), (0.8, 0.8)))
 
 
 def test_placeholder_mask_is_bgra_with_transparent_and_opaque_regions() -> None:

@@ -1,18 +1,26 @@
-"""Drawing fingertip markers onto a frame.
+"""Drawing overlays onto a frame: fingertip markers and the face mask.
 
-One pure function, no state, no imports beyond ``cv2``/``numpy``.  It lives in
-its own module rather than inside :mod:`zoomblur.ui` because the planned AR work
-will want to draw into the *outgoing* frame from :mod:`zoomblur.pipeline`, which
-is then one call rather than a refactor.
+It lives in its own module rather than inside :mod:`zoomblur.ui` because the
+planned AR work will want to draw into the *outgoing* frame from
+:mod:`zoomblur.pipeline`, which is then one call rather than a refactor.
+:func:`draw_face_mask` is clipped to the window :func:`hand_quad` finds in the
+two hands' fingertips, so the two overlays share this module rather than
+living apart. :func:`load_mask_rgba` keeps one piece of module-level state --
+a cache of decoded mask images, keyed by path -- so the mask is read from disk
+once rather than every frame.
 
 Design contract
 ---------------
-* :func:`draw_fingertips` mutates the canvas it is handed and returns it.
+* :func:`draw_fingertips` and :func:`draw_face_mask` mutate the canvas they
+  are handed and return it.
 * Points outside ``[0, 1]`` — and NaN — are skipped, never clamped.  A clamped
   point renders a dot pinned to the frame edge, which reads as a tracked finger
   that is not there.
 * ``mirrored`` exists because :class:`~zoomblur.ui.PreviewWindow` flips the
-  canvas before the overlay runs.  Without it every dot lands on the wrong side.
+  canvas before the overlay runs.  Without it every dot -- and the mask --
+  lands on the wrong side.
+* :func:`draw_face_mask` draws nothing without a ``quad``: the mask exists
+  only inside the window the hands frame, never across the whole frame.
 """
 
 from __future__ import annotations
@@ -192,7 +200,7 @@ def draw_fingertips(
     radius: int = 6,
     thickness: int = 2,
 ) -> np.ndarray:
-    """Draw the framed panel, the spans joining the fingertips, and the dots.
+    """Draw the spans joining the fingertips, and the dots.
 
     Each hand gets its own thumb -> index span, fading from the thumb's colour
     to the index's. When two or more hands are present, the first two are also

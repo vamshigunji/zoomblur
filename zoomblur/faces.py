@@ -72,7 +72,12 @@ ENV_FACE_MODEL: Final[str] = "ZOOMBLUR_FACE_MODEL"
 _ANCHOR_LANDMARKS: Final[tuple[int, ...]] = (1, 152, 33, 263, 61, 291)
 
 #: The same six points on a canonical face, in millimetres, nose tip at the
-#: origin.  +x is the subject's right, +y is up, +z is out of the face.
+#: origin.  +x points toward the subject's own right, +y is up, +z is out of
+#: the face.  "left"/"right" in the labels below are always anatomical -- the
+#: subject's own left and right, not screen-left/right as they appear in an
+#: unmirrored frontal image -- so the subject's RIGHT eye (landmark 263) has
+#: positive x and the subject's LEFT eye (landmark 33) has negative x, exactly
+#: as the rows below already do; do not "fix" that sign.
 #: solvePnP pairs these with the detected 2D points *positionally*, so this
 #: array's order must match :data:`_ANCHOR_LANDMARKS` exactly.
 _MODEL_POINTS: Final[np.ndarray] = np.array(
