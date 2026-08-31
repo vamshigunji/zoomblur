@@ -5,6 +5,7 @@ Drawing is pure and synchronous, so these tests assert on pixels directly.
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 import pytest
 
@@ -1097,3 +1098,65 @@ def test_the_face_of_the_mask_survives_culling(mirrored) -> None:
         f"mirrored={mirrored}: the middle of the face is bare -- the cull is "
         f"keeping the far side and discarding the near one"
     )
+
+
+# --- declared fit (sidecar) -----------------------------------------------
+
+
+def _solid_mask(width=400, height=600):
+    """An opaque plate with no holes at all -- a full mask, like Jerry."""
+    plate = np.zeros((height, width, 4), dtype=np.uint8)
+    plate[:, :, :3] = 200
+    plate[:, :, 3] = 255
+    return plate
+
+
+def test_a_solid_mask_can_declare_where_its_eyes_are(tmp_path) -> None:
+    """A full mask has painted eyes and no holes, so nothing is measurable.
+
+    Without this it falls back to a guess and lands wherever that guess says.
+    The shipped Jerry mask is exactly this case: its two largest bright blobs
+    are its *ears*, so no amount of pixel cleverness finds its eyes.
+    """
+    import json
+
+    from zoomblur.overlay import _DEFAULT_FIT, load_mask_fit, mask_fit
+
+    plate = _solid_mask()
+    art = tmp_path / "jerry.png"
+    cv2.imwrite(str(art), plate)
+
+    assert mask_fit(plate) == _DEFAULT_FIT, "a solid plate has nothing to measure"
+
+    (tmp_path / "jerry.json").write_text(json.dumps({
+        "eye_left": [120.0, 400.0], "eye_right": [280.0, 400.0],
+    }))
+    centre, eye_row, head_width = load_mask_fit(str(art), plate)
+    assert centre == pytest.approx(200 / 400, abs=0.01)
+    assert eye_row == pytest.approx(400 / 600, abs=0.01)
+    assert head_width == pytest.approx(1.0, abs=0.01)
+
+
+def test_a_broken_sidecar_falls_back_instead_of_stopping_the_camera(tmp_path, caplog) -> None:
+    """Bad metadata is a warning and a measurement, never a dead feed."""
+    import logging
+
+    from zoomblur.overlay import load_mask_fit, mask_fit
+
+    plate = _solid_mask()
+    art = tmp_path / "jerry.png"
+    cv2.imwrite(str(art), plate)
+
+    for broken in ('{"eye_left": [1,2]}', "not json at all", '{"eye_left": "x", "eye_right": 3}'):
+        (tmp_path / "jerry.json").write_text(broken)
+        with caplog.at_level(logging.WARNING):
+            assert load_mask_fit(str(art), plate) == mask_fit(plate), broken
+
+
+def test_an_asset_without_a_sidecar_is_still_measured() -> None:
+    """The cut-out path must keep working -- the shipped cowl has no sidecar."""
+    from zoomblur.overlay import load_mask_fit, mask_fit
+
+    cut_out = _eyed_mask()
+    assert load_mask_fit("/nonexistent/cowl.png", cut_out) == mask_fit(cut_out)
+    assert load_mask_fit(None, cut_out) == mask_fit(cut_out)

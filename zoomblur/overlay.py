@@ -27,7 +27,9 @@ Design contract
 
 from __future__ import annotations
 
+import json
 import logging
+import pathlib
 from functools import lru_cache
 from typing import Final, Sequence
 
@@ -44,6 +46,7 @@ __all__ = [
     "load_mask_rgba",
     "PLACEHOLDER_MASK_SIZE",
     "mask_fit",
+    "load_mask_fit",
     "HEAD_WIDTH_RATIO",
     "draw_face_anchors",
     "augment",
@@ -376,6 +379,61 @@ _DEFAULT_FIT: Final[tuple[float, float, float]] = (0.5, 0.42, 1.0)
 HEAD_WIDTH_RATIO: Final[float] = 2.0
 
 
+def load_mask_fit(path: "str | None", mask_rgba: np.ndarray) -> tuple[float, float, float]:
+    """The artwork's fit, from a sidecar if it has one, else measured.
+
+    :func:`mask_fit` reads the eye positions off the alpha channel, which only
+    works for a cut-out mask -- one with holes where the wearer's eyes go.  A
+    *solid* mask has its own eyes painted on and no holes at all, and nothing
+    in the pixels reliably says which dark ovals are eyes (on the shipped Jerry
+    mask the two largest bright blobs are its ears).
+
+    So an asset may declare them.  Next to ``jerry.png`` put ``jerry.json``::
+
+        {"eye_left": [253.6, 341.9], "eye_right": [483.4, 341.7]}
+
+    in pixel coordinates of that image, left and right as *you* look at it.
+    Everything else is still measured: how wide the artwork is at that eye row
+    is what sizes the mask, and the alpha channel already says that.
+
+    This is the small version of what Snap's Lens Studio and Meta's Spark do --
+    ship the alignment with the asset rather than hope it can be inferred.
+    """
+    if path:
+        sidecar = pathlib.Path(path).with_suffix(".json")
+        try:
+            if sidecar.is_file():
+                declared = json.loads(sidecar.read_text())
+                left = declared["eye_left"]
+                right = declared["eye_right"]
+                mask_h, mask_w = mask_rgba.shape[:2]
+                centre = (float(left[0]) + float(right[0])) / 2.0 / mask_w
+                eye_row = (float(left[1]) + float(right[1])) / 2.0 / mask_h
+                head = _opaque_width_at(mask_rgba, eye_row * mask_h)
+                if head is not None and 0.0 < centre < 1.0 and 0.0 < eye_row < 1.0:
+                    return (centre, eye_row, head)
+                logger.warning("%s: implausible eye positions, ignoring", sidecar)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            # A broken sidecar must not stop the camera; the alpha channel is
+            # still there to measure.
+            logger.warning("%s: unreadable (%s), measuring the artwork instead",
+                           sidecar, exc)
+    return mask_fit(mask_rgba)
+
+
+def _opaque_width_at(mask_rgba: np.ndarray, row: float) -> "float | None":
+    """Fraction of the image width that is opaque on ``row``."""
+    mask_h, mask_w = mask_rgba.shape[:2]
+    if mask_rgba.shape[2] < 4:
+        return 1.0
+    index = int(round(min(max(row, 0.0), mask_h - 1.0)))
+    opaque = np.nonzero(mask_rgba[index, :, 3] > 128)[0]
+    if opaque.size < 2:
+        return None
+    width = float(opaque.max() - opaque.min()) / mask_w
+    return width if width >= 0.05 else None
+
+
 def mask_fit(mask_rgba: np.ndarray) -> tuple[float, float, float]:
     """Measure the artwork: ``(centre_x, eye_row, head_width)`` as 0-1 fractions.
 
@@ -416,13 +474,10 @@ def mask_fit(mask_rgba: np.ndarray) -> tuple[float, float, float]:
         return _DEFAULT_FIT
 
     eye_row = (cy1 + cy2) / 2.0
-    opaque_at_eyes = np.nonzero(alpha[int(round(eye_row))] > 128)[0]
-    if opaque_at_eyes.size < 2:  # no artwork across the eye row to measure
+    head_width = _opaque_width_at(mask_rgba, eye_row)
+    if head_width is None:  # nothing across the eye row, or degenerate
         return _DEFAULT_FIT
-    head_width = float(opaque_at_eyes.max() - opaque_at_eyes.min())
-    if head_width < 0.05 * mask_w:  # degenerate, would blow up the scale
-        return _DEFAULT_FIT
-    return ((cx1 + cx2) / 2.0 / mask_w, eye_row / mask_h, head_width / mask_w)
+    return ((cx1 + cx2) / 2.0 / mask_w, eye_row / mask_h, head_width)
 
 
 #: Fraction past the artwork's edge the outermost skirt ring sits, so
@@ -459,7 +514,8 @@ def _blend_rgba(canvas, warped, quad, x0, y0, y1, x1) -> None:
     roi[:] = (warped[:, :, :3] * alpha + roi * (1.0 - alpha)).astype(np.uint8)
 
 
-def _mask_plane(mask_rgba: np.ndarray, scale: float) -> tuple[float, float, float, float]:
+def _mask_plane(mask_rgba: np.ndarray, scale: float,
+                fit: "tuple[float, float, float] | None" = None) -> tuple[float, float, float, float]:
     """Where the artwork sits in model space: ``(x_left, y_top, width, height)``.
 
     Size comes from head breadth, position from the artwork's own eye holes
@@ -469,7 +525,7 @@ def _mask_plane(mask_rgba: np.ndarray, scale: float) -> tuple[float, float, floa
     from zoomblur.faces import _MODEL_POINTS  # noqa: PLC0415
 
     mask_h, mask_w = mask_rgba.shape[:2]
-    fu_centre, fv_eyes, fu_head = mask_fit(mask_rgba)
+    fu_centre, fv_eyes, fu_head = fit if fit is not None else mask_fit(mask_rgba)
     eye_span = float(_MODEL_POINTS[3][0] - _MODEL_POINTS[2][0])
     plane_w = eye_span * HEAD_WIDTH_RATIO * float(scale) / fu_head
     plane_h = plane_w * (mask_h / mask_w)  # never distort the artwork
@@ -588,6 +644,7 @@ def draw_face_mask_3d(
     quad: "np.ndarray | None" = None,
     mirrored: bool = False,
     scale: float = 1.0,
+    fit: "tuple[float, float, float] | None" = None,
 ) -> np.ndarray:
     """Warp ``mask_rgba`` onto the tracked face *mesh* rather than a flat plane.
 
@@ -603,7 +660,8 @@ def draw_face_mask_3d(
     mesh = None if pose is None else getattr(pose, "mesh", None)
     if mesh is None:
         return draw_face_mask(
-            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale
+            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale,
+            fit=fit,
         )
     if quad is None:
         return canvas
@@ -614,13 +672,14 @@ def draw_face_mask_3d(
     tris, face_count, _ring_size, mesh_triangles = _warp_triangles()
     if len(mesh) < face_count:
         return draw_face_mask(
-            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale
+            canvas, pose, mask_rgba, quad=quad, mirrored=mirrored, scale=scale,
+            fit=fit,
         )
 
     # The same plane the flat placement uses, so a mask that is correctly sized
     # and centred flat stays so here.
     mask_h, mask_w = mask_rgba.shape[:2]
-    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale)
+    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale, fit)
     verts = np.vstack(
         [canonical_face_mesh()[0], _skirt_ring(x_left, y_top, plane_w, plane_h)]
     )
@@ -732,6 +791,7 @@ def draw_face_mask(
     quad: "np.ndarray | None" = None,
     mirrored: bool = False,
     scale: float = 1.0,
+    fit: "tuple[float, float, float] | None" = None,
 ) -> np.ndarray:
     """Warp ``mask_rgba`` onto the face described by ``pose``.
 
@@ -774,7 +834,7 @@ def draw_face_mask(
     height, width = canvas.shape[:2]
     mask_h, mask_w = mask_rgba.shape[:2]
     cz = float(_MODEL_POINTS[2][2]) + MASK_FORWARD_OFFSET
-    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale)
+    x_left, y_top, plane_w, plane_h = _mask_plane(mask_rgba, scale, fit)
 
     # Corners in face-plane order matching ``src`` below: TL, TR, BR, BL.
     corners_3d = np.array(
@@ -894,11 +954,14 @@ def augment(
             if settings.face_mask_debug:
                 draw_face_anchors(canvas, face_pose, mirrored=mirrored)
             draw = draw_face_mask_3d if settings.face_mask_3d else draw_face_mask
+            art = load_mask_rgba(settings.face_mask_path or None)
             draw(
-                canvas, face_pose,
-                load_mask_rgba(settings.face_mask_path or None),
+                canvas, face_pose, art,
                 quad=window, mirrored=mirrored,
                 scale=float(settings.face_mask_scale),
+                # The path is only known here, and a solid mask needs its
+                # sidecar to say where its eyes are.
+                fit=load_mask_fit(settings.face_mask_path or None, art),
             )
         except Exception:  # noqa: BLE001
             logger.debug("Face mask overlay failed", exc_info=True)

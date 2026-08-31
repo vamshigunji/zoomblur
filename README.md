@@ -126,6 +126,7 @@ zoomblur --check          # is the virtual camera ready? which segmenter will I 
 zoomblur --list-cameras   # which index is my webcam?
 zoomblur                  # go
 zoomblur --batman-mode    # ...or go as Batman
+zoomblur --jerry-mode     # ...or as Jerry
 ```
 
 `--check` prints the detected virtual-camera backend, an actionable message if it is missing, and the list of segmentation backends that look usable. `--list-cameras` prints an `INDEX / BACKEND / NAME` table; pass the index you want as `--camera N` if it is not `0`.
@@ -172,6 +173,7 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `--portal-scene PATH` | path | Image to show behind you, replacing your real background. With `--track-hands` it appears only inside the window your hands frame; without it, across the whole picture. |
 | `--augment-output` / `--no-augment-output` | — | Send the mask, portal and fingertips to the virtual camera too (default: off — the preview shows the effects, the meeting sees only the blur). |
 | `--batman-mode` | — | The whole stack in one flag: bundled cowl warped in 3D, Gotham behind you, sent to the call. Any flag you give explicitly still wins. |
+| `--jerry-mode` | — | Same, wearing Jerry's whole head with a mouse-height house behind you. |
 | `--no-preview` | — | Do not open the local preview window (stop with Ctrl-C). |
 | `--dry-run` | — | Run the whole pipeline but discard frames instead of publishing them. Needs no virtual-camera backend. |
 | `--config PATH` | path | Config file to read and write instead of the default. |
@@ -234,15 +236,28 @@ curl -L -o ~/.cache/zoomblur/face_landmarker.task \
 
 `setup.sh` / `setup.ps1` fetch this automatically, the same way they fetch the segmentation and hand models. If the model is missing, or this build of mediapipe can't run the face graph at all, `--face-mask` shows no mask at all — it never fakes one. Run `zoomblur --check` to see which case you're in.
 
-### Batman mode
+### Bundled looks
 
 ```bash
-zoomblur --batman-mode
+zoomblur --batman-mode    # cowl + rain-soaked Gotham
+zoomblur --jerry-mode     # Jerry's head + a mouse-height house
 ```
 
-One flag for the whole stack: the bundled cowl warped across your face mesh in 3D, a rain-soaked Gotham replacing your background, and all of it sent to the virtual camera so the call sees it too. It expands to `--face-mask --face-mask-3d --face-mask-image <cowl> --portal-scene <gotham> --augment-output --no-blur`, and **any flag you pass explicitly still wins** — `--batman-mode --no-augment-output` really does keep it off the call, so you can try the look privately first. Add `--track-hands` to shrink the whole effect into a portal your fingers frame.
+One flag for the whole stack: the mask warped across your face mesh in 3D, a scene replacing your background, and all of it sent to the virtual camera so the call sees it too. Each expands to `--face-mask --face-mask-3d --face-mask-image <mask> --portal-scene <scene> --augment-output --no-blur`, and **any flag you pass explicitly still wins** — `--batman-mode --no-augment-output` really does keep it off the call, so you can try the look privately first. Add `--track-hands` to shrink the whole effect into a portal your fingers frame.
 
-The artwork ships with the package (`zoomblur/data/batman/`), so it works from a fresh clone with no downloads. `zoomblur --check` lists the bundled assets and names any that are missing.
+The artwork ships with the package (`zoomblur/data/`), so it works from a fresh clone with no downloads. `zoomblur --check` lists the bundled assets and names any that are missing.
+
+**Adding your own look** is one entry in `_PRESETS` (`zoomblur/cli.py`) plus two images; the `--<name>-mode` flag, the `--check` listing and the startup banner all generate from that table.
+
+#### Telling ZoomBlur where a mask's eyes are
+
+Placement is normally measured from the artwork's *transparent eye holes* — a cut-out mask states where its eyes are by having holes there, which is how the Batman cowl works. A **solid** mask has its own eyes painted on and no holes at all, and that cannot be inferred from pixels (on the Jerry artwork the two largest bright regions are its ears). Such a mask declares them instead, in a `.json` beside the image:
+
+```json
+{"eye_left": [253.6, 341.9], "eye_right": [483.4, 341.7]}
+```
+
+Pixel coordinates in that image, left and right as you look at it. Everything else is still measured — how wide the artwork is at that eye row is what sizes the mask, and the alpha channel already says that. A missing sidecar means "measure it"; a broken one logs a warning and falls back to measuring, never to a stalled camera.
 
 It also turns hand tracking **off** explicitly. A saved config with hands tracked would otherwise leave every effect windowless and invisible until you raised both hands — indistinguishable from the feature being broken.
 

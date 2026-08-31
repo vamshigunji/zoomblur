@@ -1,0 +1,5 @@
+{
+  "_comment": "Where this mask's painted eyes are, in pixels of mask.png. A solid mask has no eye holes for zoomblur to measure, so it declares them. Left and right as you look at the image.",
+  "eye_left": [253.6, 341.9],
+  "eye_right": [483.4, 341.7]
+}

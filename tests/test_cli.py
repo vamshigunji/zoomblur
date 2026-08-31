@@ -986,13 +986,44 @@ def test_check_names_a_missing_bundled_asset(
     assert "MISSING" not in healthy, healthy
     assert "cowl.png" not in healthy, "healthy output should not name paths"
 
-    # Point the package at an empty directory: every asset goes missing.
+    # Point everything at files that are not there.
     import zoomblur.cli as cli_module
 
     monkeypatch.setattr(cli_module, "__file__", "/nonexistent/zoomblur/cli.py")
+    monkeypatch.setattr(cli_module, "_PRESETS", {
+        "ghost": {"face_mask_path": "/nonexistent/mask.png",
+                  "portal_scene": "/nonexistent/scene.jpg"},
+    })
     _report_bundled_assets()
     broken = capsys.readouterr().out
     assert broken.count("MISSING") == 3, broken
     assert "canonical_face.npz" in broken
-    assert "cowl.png" in broken
+    assert "mask.png" in broken
     assert "pip install -e ." in broken
+
+
+@pytest.mark.parametrize("look", ["batman", "jerry"])
+def test_every_bundled_look_turns_the_whole_thing_on(look) -> None:
+    """Each preset is one flag, and each one's artwork actually ships."""
+    settings = _settings_for([f"--{look}-mode"])
+
+    assert settings.face_mask is True
+    assert settings.face_mask_3d is True
+    assert settings.augment_output is True, "the meeting would see none of it"
+    assert settings.hand_tracking is False, "invisible until both hands are up"
+    assert settings.blur_enabled is False
+
+    for label, raw in (("mask", settings.face_mask_path),
+                       ("scene", settings.portal_scene)):
+        path = pathlib.Path(raw)
+        assert path.is_file(), f"{look} {label} missing: {raw}"
+        assert "zoomblur" in path.parts, f"{look} {label} is not bundled"
+
+
+def test_the_looks_do_not_share_artwork() -> None:
+    """A copy-paste in _PRESETS would make one look silently wear the other's."""
+    batman = _settings_for(["--batman-mode"])
+    jerry = _settings_for(["--jerry-mode"])
+
+    assert batman.face_mask_path != jerry.face_mask_path
+    assert batman.portal_scene != jerry.portal_scene

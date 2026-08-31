@@ -256,18 +256,17 @@ def build_parser() -> argparse.ArgumentParser:
             "without it, across the whole picture"
         ),
     )
-    effect.add_argument(
-        "--batman-mode",
-        dest="batman_mode",
-        action="store_true",
-        help=(
-            "the whole thing at once: bundled Batman cowl warped onto your face "
-            "in 3D, Gotham behind you, sent to the virtual camera. Equivalent to "
-            "--face-mask --face-mask-3d --portal-scene <gotham> --augment-output "
-            "--no-blur, and any of those given explicitly still wins. Add "
-            "--track-hands to shrink it into a portal your fingers frame"
-        ),
-    )
+    for _name, _blurb in _PRESET_BLURB.items():
+        effect.add_argument(
+            f"--{_name}-mode",
+            dest=f"{_name}_mode",
+            action="store_true",
+            help=(
+                f"the whole thing at once: {_blurb}, sent to the virtual camera. "
+                f"Any flag you also give explicitly still wins. Add --track-hands "
+                f"to shrink it into a portal your fingers frame"
+            ),
+        )
     effect.add_argument(
         "--augment-output",
         dest="augment_output",
@@ -375,34 +374,50 @@ def _resolve_config_path(raw: str | None) -> pathlib.Path | None:
     return pathlib.Path(raw).expanduser()
 
 
-#: Bundled looks, applied before any explicit flag so that
-#: ``--batman-mode --no-augment-output`` still means what it says.  A preset is
-#: only a set of defaults; it is never the last word.
+#: Bundled looks.  Applied *before* any explicit flag, so
+#: ``--batman-mode --no-augment-output`` still means what it says: a preset is
+#: a set of defaults, never the last word.
+#:
+#: Each entry gets a ``--<name>-mode`` flag automatically, so a new look is one
+#: entry here plus its artwork.
 _ASSETS: Final[pathlib.Path] = pathlib.Path(__file__).with_name("data")
 
-_PRESETS: dict[str, dict[str, Any]] = {
-    "batman": {
+
+def _look(folder: str, mask: str, scene: str, *, scale: float = 1.0) -> dict[str, Any]:
+    """One bundled look: mask on your face, scene behind you, sent to the call."""
+    return {
         # Explicitly off: a saved config with hand tracking on would otherwise
         # leave the whole preset invisible until both hands are raised, which
-        # looks exactly like the feature being broken.  --batman-mode
+        # looks exactly like the feature being broken.  --<name>-mode
         # --track-hands is how you ask for the finger-framed portal.
         "hand_tracking": False,
         "face_mask": True,
         "face_mask_3d": True,
-        "face_mask_path": str(_ASSETS / "batman" / "cowl.png"),
-        "face_mask_scale": 1.0,
-        "portal_scene": str(_ASSETS / "batman" / "gotham.jpg"),
+        "face_mask_path": str(_ASSETS / folder / mask),
+        "face_mask_scale": scale,
+        "portal_scene": str(_ASSETS / folder / scene),
         "augment_output": True,
         "blur_enabled": False,
-    },
+    }
+
+
+_PRESETS: dict[str, dict[str, Any]] = {
+    "batman": _look("batman", "cowl.png", "gotham.jpg"),
+    "jerry": _look("jerry", "mask.png", "house.jpg"),
+}
+
+_PRESET_BLURB: dict[str, str] = {
+    "batman": "the Batman cowl warped onto your face in 3D, Gotham behind you",
+    "jerry": "Jerry's whole head over yours in 3D, a mouse-height house behind you",
 }
 
 
 def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
     """Layer explicitly supplied CLI flags on top of the persisted settings."""
     overrides: dict[str, Any] = {}
-    if getattr(args, "batman_mode", False):
-        overrides.update(_PRESETS["batman"])
+    for _name, _preset in _PRESETS.items():
+        if getattr(args, f"{_name}_mode", False):
+            overrides.update(_preset)
     if args.camera is not None:
         overrides["camera_index"] = args.camera
     if args.width is not None:
@@ -666,12 +681,11 @@ def _report_bundled_assets() -> None:
     _out("")
     _out("bundled assets")
     missing = 0
-    for label, relative in (
-        ("face mesh", "data/canonical_face.npz"),
-        ("batman cowl", "data/batman/cowl.png"),
-        ("batman scene", "data/batman/gotham.jpg"),
-    ):
-        path = pathlib.Path(__file__).parent / relative
+    wanted = [("face mesh", pathlib.Path(__file__).parent / "data" / "canonical_face.npz")]
+    for name, preset in _PRESETS.items():
+        wanted.append((f"{name} mask", pathlib.Path(preset["face_mask_path"])))
+        wanted.append((f"{name} scene", pathlib.Path(preset["portal_scene"])))
+    for label, path in wanted:
         if path.is_file():
             _out(f"  {label:12}: ok ({path.stat().st_size // 1024} KB)")
         else:
@@ -757,7 +771,8 @@ def _cmd_check() -> int:
     if available:
         _out("Ready. Start streaming with:")
         _out(f"  {PROG}")
-        _out(f"  {PROG} --batman-mode      # cowl + Gotham, sent to the call")
+        _out(f"  {PROG} --batman-mode  # cowl + Gotham, sent to the call")
+        _out(f"  {PROG} --jerry-mode   # Jerry + house, sent to the call")
     else:
         _out("The virtual camera sink is not usable yet:")
         for line in install_hint().splitlines():

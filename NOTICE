@@ -39,15 +39,21 @@ setup.sh and setup.ps1 download them to a local cache at install time.
 
 
 --------------------------------------------------------------------------------
-Bundled artwork  ->  zoomblur/data/batman/cowl.png, zoomblur/data/batman/gotham.jpg
+Bundled artwork  ->  zoomblur/data/batman/, zoomblur/data/jerry/
 --------------------------------------------------------------------------------
 
-These two images were produced with a generative image model and ship with the
-package so that `--batman-mode` works from a clean clone.
+These images were produced with a generative image model and ship with the
+package so that the bundled looks (`--batman-mode`, `--jerry-mode`) work from
+a clean clone.
 
-They depict a costume and setting associated with a character owned by DC
-Comics / Warner Bros. Entertainment. ZoomBlur claims no affiliation with,
-endorsement by, or rights in that property. The images are included for
-personal and demonstrative use of this software. If you intend to distribute
-or use ZoomBlur commercially, replace them: nothing in the code depends on
-their content, only on the two paths in zoomblur/cli.py's `_PRESETS`.
+They depict costumes and settings associated with characters owned by third
+parties -- Batman by DC Comics / Warner Bros., Tom and Jerry by Warner Bros.
+Discovery. ZoomBlur claims no affiliation with, endorsement by, or rights in
+those properties. The images are included for personal and demonstrative use
+of this software.
+
+If you intend to distribute or use ZoomBlur commercially, replace them.
+Nothing in the code depends on their content: a look is one entry in
+`_PRESETS` in zoomblur/cli.py plus its two image files, and a mask that has no
+transparent eye holes carries a small `.json` beside it saying where its eyes
+are (see zoomblur/data/jerry/mask.json).
