@@ -662,7 +662,13 @@ def test_hand_hint_when_the_probe_says_the_build_is_broken() -> None:
     from zoomblur.cli import _hand_hint
 
     lines = "\n".join(_hand_hint(True, pathlib.Path("/fake/hand_landmarker.task"), False))
-    assert "crashes" in lines
+    # A probe reports unsafe for two very different reasons -- the build really
+    # aborts, or the machine was too busy to finish in time.  The hint must
+    # offer the recoverable one first: telling someone mid-setup that there is
+    # "no fix available" when re-running is the fix is how people give up.
+    assert "--check" in lines, "the recoverable case is not offered"
+    assert "no fix" not in lines.lower()
+    assert "aborts" in lines, "the unrecoverable case is not explained"
     assert "pip install" not in lines
     assert "Drop hand_landmarker.task" not in lines
 
@@ -864,7 +870,13 @@ def test_face_hint_when_the_probe_says_the_build_is_broken() -> None:
     from zoomblur.cli import _face_hint
 
     lines = "\n".join(_face_hint(True, pathlib.Path("/fake/face_landmarker.task"), False))
-    assert "crashes" in lines
+    # A probe reports unsafe for two very different reasons -- the build really
+    # aborts, or the machine was too busy to finish in time.  The hint must
+    # offer the recoverable one first: telling someone mid-setup that there is
+    # "no fix available" when re-running is the fix is how people give up.
+    assert "--check" in lines, "the recoverable case is not offered"
+    assert "no fix" not in lines.lower()
+    assert "aborts" in lines, "the unrecoverable case is not explained"
     assert "pip install" not in lines
     assert "Drop face_landmarker.task" not in lines
 

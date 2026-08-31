@@ -103,7 +103,12 @@ _TIMESTAMP_STEP_MS: Final[int] = 33
 #: sized for "how long can a live meeting's video freeze", not for
 #: generosity toward a loaded machine.  The observed probe takes ~0.5s;
 #: 5s is a 10x margin over that, not a guess at the slowest plausible one.
-_PROBE_TIMEOUT_S: Final[float] = 5.0
+#: Seconds the out-of-process probe gets to finish.  Generous on purpose: it
+#: runs once per process, and the machine is at its busiest exactly when it
+#: first runs -- during setup, right after pip and three model downloads.  A
+#: probe that times out is reported as unsafe, so a tight limit turns "your
+#: laptop was busy" into "your mediapipe build is broken, no fix available".
+_PROBE_TIMEOUT_S: Final[float] = 20.0
 
 #: Cached probe result; ``None`` means "not yet probed".
 _probe_result: bool | None = None

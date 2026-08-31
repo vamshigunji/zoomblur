@@ -550,13 +550,19 @@ def _hand_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
             f"              (or point {ENV_HAND_MODEL} at one).",
         ]
     if not safe:
+        # Two very different causes reach here: the probe crashed (this build
+        # really is broken) or it timed out (the machine was busy). Only the
+        # first is hopeless, so do not tell someone mid-setup that there is no
+        # fix when re-running is the fix.
         return note + [
-            "fix         : none available here -- mediapipe is installed and the",
-            "              model is cached, but this mediapipe build's hand",
-            "              tracker crashes this Python process (the safety probe",
+            "fix         : re-run `zoomblur --check` first -- the probe is",
+            "              re-run each time, and a busy machine can time it out.",
+            "              If it keeps saying this: mediapipe is installed and",
+            "              the model is cached, but this build's hand",
+            "              tracker aborts this Python process (the safety probe",
             "              caught it before it could take the camera down).",
-            "              Reinstalling mediapipe or the model will not help; a",
-            "              different mediapipe/platform build might.",
+            "              Reinstalling will not help; a different",
+            "              mediapipe/platform build might.",
         ]
     return []
 
@@ -588,13 +594,19 @@ def _face_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
             f"              (or point {ENV_FACE_MODEL} at one).",
         ]
     if not safe:
+        # Two very different causes reach here: the probe crashed (this build
+        # really is broken) or it timed out (the machine was busy). Only the
+        # first is hopeless, so do not tell someone mid-setup that there is no
+        # fix when re-running is the fix.
         return note + [
-            "fix         : none available here -- mediapipe is installed and the",
-            "              model is cached, but this mediapipe build's face",
-            "              tracker crashes this Python process (the safety probe",
+            "fix         : re-run `zoomblur --check` first -- the probe is",
+            "              re-run each time, and a busy machine can time it out.",
+            "              If it keeps saying this: mediapipe is installed and",
+            "              the model is cached, but this build's face",
+            "              tracker aborts this Python process (the safety probe",
             "              caught it before it could take the camera down).",
-            "              Reinstalling mediapipe or the model will not help; a",
-            "              different mediapipe/platform build might.",
+            "              Reinstalling will not help; a different",
+            "              mediapipe/platform build might.",
         ]
     return []
 

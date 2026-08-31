@@ -113,7 +113,12 @@ _TIMESTAMP_STEP_MS: Final[int] = 33
 #: Seconds to wait for the out-of-process safety probe. Chosen for a live
 #: frame loop, not for generosity: this can run inline between two frames
 #: when the user toggles the mask on, and a long stall freezes their video.
-_PROBE_TIMEOUT_S: Final[float] = 5.0
+#: Seconds the out-of-process probe gets to finish.  Generous on purpose: it
+#: runs once per process, and the machine is at its busiest exactly when it
+#: first runs -- during setup, right after pip and three model downloads.  A
+#: probe that times out is reported as unsafe, so a tight limit turns "your
+#: laptop was busy" into "your mediapipe build is broken, no fix available".
+_PROBE_TIMEOUT_S: Final[float] = 20.0
 
 #: Cached probe result; ``None`` means "not yet probed".
 _probe_result: bool | None = None
