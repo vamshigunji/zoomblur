@@ -125,6 +125,7 @@ If you ran `setup.sh` the first of these has already happened; run it again any 
 zoomblur --check          # is the virtual camera ready? which segmenter will I get?
 zoomblur --list-cameras   # which index is my webcam?
 zoomblur                  # go
+zoomblur --batman-mode    # ...or go as Batman
 ```
 
 `--check` prints the detected virtual-camera backend, an actionable message if it is missing, and the list of segmentation backends that look usable. `--list-cameras` prints an `INDEX / BACKEND / NAME` table; pass the index you want as `--camera N` if it is not `0`.
@@ -163,8 +164,14 @@ Every flag overrides the persisted config file for that run. On a clean exit the
 | `--backend B` | `auto`, `mediapipe`, `onnx`, `none` | Segmentation backend. `auto` walks mediapipe → onnx → none. |
 | `--track-hands` / `--no-track-hands` | — | Track thumb + index fingertips and show them in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-track-hands`. |
 | `--max-hands N` | 1–4 | How many hands to track at once (default: 2). |
-| `--face-mask` / `--no-face-mask` | — | Warp a mask onto your tracked face and show it in the preview (default: off). Preview-only — never sent to the virtual camera. Toggle back off with `--no-face-mask`. |
+| `--face-mask` / `--no-face-mask` | — | Warp a mask onto your tracked face (default: off). Preview-only unless `--augment-output`. Toggle back off with `--no-face-mask`. |
 | `--face-mask-image PATH` | path | PNG (with alpha) to use as the mask instead of the built-in drawn placeholder. |
+| `--face-mask-3d` / `--no-face-mask-3d` | — | Warp the mask across the tracked face *mesh* rather than a flat plane, so it bends over your nose and foreshortens when you turn. Costs several times more per frame. |
+| `--face-mask-scale N` | 0.2–6.0 | Fine-tune the fit (default 1.0). The mask is auto-sized from its own artwork, so 1.0 is the measured fit and this only nudges it. |
+| `--face-mask-debug` / `--no-face-mask-debug` | — | Mark the six landmarks the head pose is solved from, so you can see whether the mask's eye holes sit on your eyes. |
+| `--portal-scene PATH` | path | Image to show behind you, replacing your real background. With `--track-hands` it appears only inside the window your hands frame; without it, across the whole picture. |
+| `--augment-output` / `--no-augment-output` | — | Send the mask, portal and fingertips to the virtual camera too (default: off — the preview shows the effects, the meeting sees only the blur). |
+| `--batman-mode` | — | The whole stack in one flag: bundled cowl warped in 3D, Gotham behind you, sent to the call. Any flag you give explicitly still wins. |
 | `--no-preview` | — | Do not open the local preview window (stop with Ctrl-C). |
 | `--dry-run` | — | Run the whole pipeline but discard frames instead of publishing them. Needs no virtual-camera backend. |
 | `--config PATH` | path | Config file to read and write instead of the default. |
@@ -208,7 +215,13 @@ curl -L -o ~/.cache/zoomblur/hand_landmarker.task \
 
 ### Face mask
 
-`--face-mask` tracks your head pose (position, rotation) and warps a mask image onto your face in the preview window, so it turns and tilts with your head instead of sliding across it flat. It is preview-only, exactly like fingertip tracking above: the mask is drawn on the window's own copy of the frame, never on the frame that reaches the virtual camera, so nobody in the call ever sees it. Toggle it live with the `f` key, or persist it with `--face-mask` / `--no-face-mask` (same on/off/leave-as-is convention as `--blur` and `--track-hands`).
+`--face-mask` tracks your head pose (position, rotation) and warps a mask image onto your face, so it turns and tilts with your head instead of sliding across it flat. Toggle it live with the `f` key, or persist it with `--face-mask` / `--no-face-mask` (same on/off/leave-as-is convention as `--blur` and `--track-hands`).
+
+By default it is **preview-only** — drawn on the window's own copy of the frame, so nobody in the call sees it. `--augment-output` sends it to the virtual camera as well. That default is deliberate: what a meeting sees is not a thing to change by accident, and a mask visible only to you is the one failure you cannot spot from your own screen.
+
+**Where it goes.** With `--track-hands` on, the mask (and the portal) are confined to the quadrilateral your thumbs and index fingers frame — no window, no augmentation. With hand tracking off, the whole frame is the window and the effects apply everywhere. The `t` key toggles between the two live.
+
+**How it is fitted.** Placement is solved from the artwork itself rather than guessed: its eye holes say where the mask goes, and how wide it is at that eye row says how big. Sizing deliberately does *not* come from the eye holes — a cowl's eye slits are far wider than eyes, and sizing by them inflates the whole mask. Head-on, the shipped cowl lands within about 1% of your eye midpoint. `--face-mask-debug` draws the landmarks so you can check that on your own face.
 
 The shipped default is not third-party artwork — it's a small domino-style mask drawn in code (a dark oval with eye holes) so the feature works and is testable with nothing on disk. Point `--face-mask-image PATH` at your own PNG (with an alpha channel; a plain BGR image gets treated as fully opaque) to wear that instead — a plain, unreadable, or wrong-format file falls back to the placeholder with a logged warning rather than stopping the camera.
 
@@ -220,6 +233,20 @@ curl -L -o ~/.cache/zoomblur/face_landmarker.task \
 ```
 
 `setup.sh` / `setup.ps1` fetch this automatically, the same way they fetch the segmentation and hand models. If the model is missing, or this build of mediapipe can't run the face graph at all, `--face-mask` shows no mask at all — it never fakes one. Run `zoomblur --check` to see which case you're in.
+
+### Batman mode
+
+```bash
+zoomblur --batman-mode
+```
+
+One flag for the whole stack: the bundled cowl warped across your face mesh in 3D, a rain-soaked Gotham replacing your background, and all of it sent to the virtual camera so the call sees it too. It expands to `--face-mask --face-mask-3d --face-mask-image <cowl> --portal-scene <gotham> --augment-output --no-blur`, and **any flag you pass explicitly still wins** — `--batman-mode --no-augment-output` really does keep it off the call, so you can try the look privately first. Add `--track-hands` to shrink the whole effect into a portal your fingers frame.
+
+The artwork ships with the package (`zoomblur/data/batman/`), so it works from a fresh clone with no downloads. `zoomblur --check` lists the bundled assets and names any that are missing.
+
+It also turns hand tracking **off** explicitly. A saved config with hands tracked would otherwise leave every effect windowless and invisible until you raised both hands — indistinguishable from the feature being broken.
+
+Expect roughly 11–16 fps at 720p depending on whether the preview is open; the 3D warp composites once for the preview and once for the outgoing frame, so `--no-preview` buys back about half of it once you are happy with the look.
 
 ---
 

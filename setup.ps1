@@ -212,7 +212,8 @@ $checkStatus = $LASTEXITCODE
 
 Write-Host "`nReady. Start it with:`n" -ForegroundColor White
 Write-Host '    .venv\Scripts\Activate.ps1' -ForegroundColor White
-Write-Host "    zoomblur`n" -ForegroundColor White
+Write-Host '    zoomblur                 # background blur' -ForegroundColor White
+Write-Host "    zoomblur --batman-mode   # cowl on your face, Gotham behind you`n" -ForegroundColor White
 Write-Host 'Then pick "OBS Virtual Camera" in Zoom (Settings > Video), Meet, or Teams.'
 Write-Host 'Start ZoomBlur before your meeting app - they only scan for cameras at launch.' -ForegroundColor White
 

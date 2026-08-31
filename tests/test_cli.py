@@ -955,3 +955,32 @@ def test_batman_mode_draws_without_hands_in_shot() -> None:
     # ...and asking for the portal explicitly still works.
     args = build_parser().parse_args(["--batman-mode", "--track-hands"])
     assert _apply_overrides(persisted, args).hand_tracking is True
+
+
+def test_check_names_a_missing_bundled_asset(
+    capsys: pytest.CaptureFixture[str], monkeypatch
+) -> None:
+    """A packaging mistake must be named, not felt.
+
+    The face mesh is loaded at import time and the preset's artwork at first
+    draw, so a missing file surfaces as an ImportError or a silently blank
+    effect. --check is the command people run when something is off, so it is
+    where the file name belongs.
+    """
+    from zoomblur.cli import _report_bundled_assets
+
+    _report_bundled_assets()
+    healthy = capsys.readouterr().out
+    assert "MISSING" not in healthy, healthy
+    assert "cowl.png" not in healthy, "healthy output should not name paths"
+
+    # Point the package at an empty directory: every asset goes missing.
+    import zoomblur.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "__file__", "/nonexistent/zoomblur/cli.py")
+    _report_bundled_assets()
+    broken = capsys.readouterr().out
+    assert broken.count("MISSING") == 3, broken
+    assert "canonical_face.npz" in broken
+    assert "cowl.png" in broken
+    assert "pip install -e ." in broken

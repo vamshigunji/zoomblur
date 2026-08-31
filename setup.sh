@@ -246,12 +246,25 @@ sys.exit(0 if backend_status()["available"] else 1)' 2>/dev/null; then
     "$VENV_PY" -c 'from zoomblur.vcam import backend_status
 print("      " + backend_status()["message"])' 2>/dev/null || true
     if ask "Open OBS now?"; then
-      open -a OBS && ok "OBS launched - click 'Start Virtual Camera', then approve when macOS asks"
+      # --startvirtualcam saves the user finding the button (OBS 28+; older
+      # builds ignore the flag and just open normally, which is the old path).
+      open -a OBS --args --startvirtualcam \
+        && ok "OBS launched with its virtual camera starting - approve the extension when macOS asks"
     fi
   else
     warn "No virtual camera backend. macOS gets one from OBS Studio."
     if command -v brew >/dev/null 2>&1 && ask "Install OBS with Homebrew now?"; then
-      brew install --cask obs && ok "OBS installed - open it once and click 'Start Virtual Camera'"
+      if brew install --cask obs; then
+        ok "OBS installed"
+        # One approval is unavoidable: macOS gates the camera extension behind
+        # a dialog. After that the device persists and OBS can be quit.
+        if ask "Start its virtual camera now?"; then
+          open -a OBS --args --startvirtualcam \
+            && ok "approve the extension when macOS asks, then you can quit OBS"
+        else
+          warn "open OBS once and click 'Start Virtual Camera' before running zoomblur"
+        fi
+      fi
     else
       warn "Download it from https://obsproject.com/download, open it once,"
       warn "and click 'Start Virtual Camera'."
@@ -287,7 +300,8 @@ set -e
 
 printf '\n%sReady.%s Start it with:\n\n' "$B" "$N"
 printf '    %ssource .venv/bin/activate%s\n' "$B" "$N"
-printf '    %szoomblur%s\n\n' "$B" "$N"
+printf '    %szoomblur%s                 %s# background blur%s\n' "$B" "$N" "$DIM" "$N"
+printf '    %szoomblur --batman-mode%s    %s# cowl on your face, Gotham behind you%s\n\n' "$B" "$N" "$DIM" "$N"
 printf 'Then pick the virtual camera in Zoom (Settings > Video), Meet, or Teams.\n'
 printf '%sStart ZoomBlur before your meeting app%s - they only scan for cameras at launch.\n' "$B" "$N"
 

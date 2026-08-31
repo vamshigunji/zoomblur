@@ -643,6 +643,32 @@ def _report_tracker_backend(
     _out("")
 
 
+def _report_bundled_assets() -> None:
+    """Check the files that ship with the package are actually there.
+
+    They are loaded at import time (the face mesh) or at first draw (the
+    preset's artwork), so a packaging mistake shows up as an ImportError or a
+    silently blank effect rather than anything that names the missing file.
+    Cheap to check, and this is the command people run when something is off.
+    """
+    _out("")
+    _out("bundled assets")
+    missing = 0
+    for label, relative in (
+        ("face mesh", "data/canonical_face.npz"),
+        ("batman cowl", "data/batman/cowl.png"),
+        ("batman scene", "data/batman/gotham.jpg"),
+    ):
+        path = pathlib.Path(__file__).parent / relative
+        if path.is_file():
+            _out(f"  {label:12}: ok ({path.stat().st_size // 1024} KB)")
+        else:
+            missing += 1
+            _out(f"  {label:12}: MISSING at {path}")
+    if missing:
+        _out("  reinstall to restore them:  pip install -e .")
+
+
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -714,9 +740,12 @@ def _cmd_check() -> int:
         "face mask", available_face_backends, find_face_model, face_tracking_is_safe, _face_hint,
     )
 
+    _report_bundled_assets()
+
     if available:
         _out("Ready. Start streaming with:")
         _out(f"  {PROG}")
+        _out(f"  {PROG} --batman-mode      # cowl + Gotham, sent to the call")
     else:
         _out("The virtual camera sink is not usable yet:")
         for line in install_hint().splitlines():
