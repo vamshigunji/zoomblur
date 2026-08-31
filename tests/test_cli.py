@@ -758,6 +758,7 @@ def test_check_reports_face_mask(capsys, tmp_path, monkeypatch) -> None:
 def test_check_probes_face_backends_deeply(monkeypatch, capsys) -> None:
     """--check must use the deep probe: the cheap form can advertise a backend
     that aborts the process, which is exactly what --check exists to prevent."""
+    import zoomblur.faces as faces_module
     from zoomblur import cli
 
     calls: list = []
@@ -766,7 +767,7 @@ def test_check_probes_face_backends_deeply(monkeypatch, capsys) -> None:
         calls.append(deep)
         return ["none"]
 
-    monkeypatch.setattr(cli, "available_face_backends", _spy, raising=False)
+    monkeypatch.setattr(faces_module, "available_face_backends", _spy)
     cli._cmd_check()
     assert True in calls, "--check did not use deep=True"
 

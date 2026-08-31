@@ -496,22 +496,6 @@ def _face_hint(installed: bool, model: "pathlib.Path | None", safe: bool) -> lis
     return []
 
 
-def available_face_backends(*, deep: bool = False) -> list[str]:
-    """Lazily-importing indirection to :func:`zoomblur.faces.available_face_backends`.
-
-    ``_cmd_check`` below calls this *bare name* rather than importing it
-    locally, so it resolves through this module's own globals at call time
-    and stays monkeypatchable at the ``cli`` boundary in tests -- a local
-    ``from zoomblur.faces import available_face_backends`` inside
-    ``_cmd_check`` would shadow any patch to ``cli.available_face_backends``
-    for the rest of that call. The import itself stays deferred, so this
-    costs nothing (no cv2) until it is actually called.
-    """
-    from zoomblur.faces import available_face_backends as _available_face_backends  # noqa: PLC0415
-
-    return _available_face_backends(deep=deep)
-
-
 def _cmd_check() -> int:
     """Print virtual-camera and segmentation backend diagnostics."""
     # Inside the try: these modules import cv2/numpy at module scope, so an
@@ -600,12 +584,13 @@ def _cmd_check() -> int:
     try:
         import importlib.util  # noqa: PLC0415 - stdlib, but only needed here
 
-        # deep=True for the same reason as hand tracking above: the cheap form
+        from zoomblur.faces import available_face_backends  # noqa: PLC0415
+
+        # deep=True: same reason as hand tracking above -- the cheap default
         # only checks that mediapipe is importable and a model file is on
-        # disk, which is not enough to rule out a build whose face graph
-        # aborts the process. --check calls the module-level
-        # available_face_backends() (not a local import of it) so it stays
-        # monkeypatchable in tests -- see that function's docstring.
+        # disk, which is not enough here. A build whose face graph
+        # LOG(FATAL)-aborts the process needs the cached out-of-process probe
+        # instead, or --check would advertise a backend that kills the app.
         face_backends = list(available_face_backends(deep=True))
     except Exception as exc:  # noqa: BLE001 - diagnosing this IS the job here
         logger.debug("available_face_backends() failed", exc_info=True)
