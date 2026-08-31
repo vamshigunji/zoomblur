@@ -263,3 +263,17 @@ Measured in the real pipeline after pinning: the `track` stage costs 7.12 ms mea
 **Consequence.** The face pose solve is one small, independently testable function (`_to_pose`) rather than a black box trusted because MediaPipe supplied it. `--check`'s `face mask` block costs one cached subprocess spawn the first time it (or `create_face_tracker("auto")`) is asked, exactly like hand tracking. Anyone who wants a specific character or brand mask supplies their own PNG; none is shipped, reviewed, or licensed here.
 
 **Revisit when.** A future mediapipe release is confirmed safe for both graphs on the same build (see D11's revisit condition) - at which point one probe could plausibly stand in for both, rather than each `*_is_safe()` re-verifying its own graph. Also revisit if `docs/superpowers/specs/2026-08-30-face-mask-overlay-design.md`'s solvePnP round-trip test is ever removed - it is the one test that proves the recovered pose is real rather than merely plausible.
+
+---
+
+## D13 — The face mask is clipped to the hand-framed window, and there is no window fill
+
+**Decision.** The quadrilateral the two hands frame is a *window*, not a painted surface. `overlay.hand_quad()` builds it from the first two hands' thumb and index tips in perimeter order; `overlay.draw_face_mask()` renders only inside it. `hand_quad()` returns `None` — and the mask draws nothing at all — when there are fewer than two hands, or when any of the four fingertips is outside `[0, 1]` or NaN. The white `PANEL_COLOR` fill that previously filled the same quadrilateral is gone.
+
+**Context.** The panel began as a way to prove the four corners could be tracked and filled. Once the face mask existed, the useful behaviour was the opposite: not painting the window, but showing the augmentation *through* it. "If there is no magic window then there is no augmentation" is the rule, so absence of a window is a first-class case rather than a degenerate one — three usable corners out of four would describe a confident triangle over the wrong part of the image, which is worse than describing nothing.
+
+**Consequence.** Two things fell out that were not the motivation. Cost dropped sharply: `draw_face_mask` warps and composites inside the window's bounding box instead of the full frame, measured **6.73 ms → 1.92 ms** per frame at 1280x720, and **0.04 ms** when no window exists — which matters because preview drawing is not a timed pipeline stage and so never appears in `--benchmark`. And the mask is drawn *before* the fingertip dots and spans, so the window's own border stays crisp on top of it.
+
+The clip is guarded by `test_nothing_is_drawn_outside_the_window`, which needed three attempts to write honestly: an axis-aligned window makes the test vacuous (the bounding-box crop alone satisfies it), and the excluded wedge has to overlap where the mask actually lands or the polygon mask is unobservable. It now uses a slanted window with the wedge in the lower half, and allows a 1.5px tolerance because `cv2.fillPoly` rasterises a diagonal edge by pixel centres — measured worst case 0.43px, against tens of pixels for a genuine spill.
+
+**Revisit when.** Something other than a face wants to render into the window — a themed background, a second overlay — at which point `hand_quad()` is already the right seam and the clip logic should move out of `draw_face_mask` into a shared compositor.

@@ -28,7 +28,7 @@ from zoomblur.hands import Fingertips
 __all__ = [
     "draw_fingertips",
     "TIP_COLORS",
-    "PANEL_COLOR",
+    "hand_quad",
     "load_mask_rgba",
     "PLACEHOLDER_MASK_SIZE",
     "draw_face_mask",
@@ -40,9 +40,6 @@ logger = logging.getLogger(__name__)
 
 #: One BGR colour per fingertip, thumb -> pinky.  Distinct hues are what let you
 #: check the finger ordering at a glance instead of trusting it.
-#: Fill for the quadrilateral the two hands frame between them.
-PANEL_COLOR: Final[tuple[int, int, int]] = (255, 255, 255)
-
 TIP_COLORS: Final[tuple[tuple[int, int, int], ...]] = (
     (80, 80, 255),    # thumb - red
     (80, 200, 255),   # index - orange
@@ -146,6 +143,38 @@ def _gradient_line(
         )
 
 
+def hand_quad(
+    hands: Sequence[Fingertips],
+    width: int,
+    height: int,
+    *,
+    mirrored: bool = False,
+) -> "np.ndarray | None":
+    """Return the window the first two hands frame, or ``None``.
+
+    Corners come back in perimeter order -- first thumb, second thumb, second
+    index, first index -- as an int32 Nx2 array ready for :func:`cv2.fillPoly`.
+
+    ``None`` means there is no window, and the caller must draw nothing: one
+    hand cannot enclose an area, and three usable corners out of four would
+    describe a confident triangle over the wrong part of the image, which is
+    worse than describing nothing.
+    """
+    if len(hands) < 2 or len(hands[0].tips) < 2 or len(hands[1].tips) < 2:
+        return None
+    corners = []
+    for point in (hands[0].tips[0], hands[1].tips[0], hands[1].tips[1], hands[0].tips[1]):
+        x, y = float(point[0]), float(point[1])
+        # NaN fails both comparisons, so it is rejected here too.
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        corners.append((
+            int(round((1.0 - x if mirrored else x) * (width - 1))),
+            int(round(y * (height - 1))),
+        ))
+    return np.array(corners, dtype=np.int32)
+
+
 def draw_fingertips(
     canvas: np.ndarray,
     hands: Sequence[Fingertips],
@@ -158,9 +187,8 @@ def draw_fingertips(
 
     Each hand gets its own thumb -> index span, fading from the thumb's colour
     to the index's. When two or more hands are present, the first two are also
-    joined thumb-to-thumb and index-to-index, closing a quadrilateral -- and
-    that quadrilateral is filled with :data:`PANEL_COLOR`, so the two hands
-    frame a blank panel between them. Everything outside it is untouched.
+    joined thumb-to-thumb and index-to-index, closing the quadrilateral that
+    :func:`hand_quad` turns into the window the face mask is clipped to.
 
     Parameters
     ----------
@@ -206,26 +234,6 @@ def draw_fingertips(
             int(round((1.0 - x if mirrored else x) * (width - 1))),
             int(round(y * (height - 1))),
         )
-
-    # The framed panel goes down first, so every span and dot lands on top of
-    # it -- a fill that covered its own border would be indistinguishable from
-    # a plain white rectangle. All four corners must be usable: filling three
-    # of them would paint a confident triangle over the wrong part of the
-    # image, which is worse than painting nothing.
-    if len(hands) >= 2 and len(hands[0].tips) >= 2 and len(hands[1].tips) >= 2:
-        corners = [
-            _pixel(hands[0].tips[0]),  # first hand, thumb
-            _pixel(hands[1].tips[0]),  # second hand, thumb
-            _pixel(hands[1].tips[1]),  # second hand, index
-            _pixel(hands[0].tips[1]),  # first hand, index
-        ]
-        if all(corner is not None for corner in corners):
-            cv2.fillPoly(
-                canvas,
-                [np.array(corners, dtype=np.int32)],
-                PANEL_COLOR,
-                cv2.LINE_AA,
-            )
 
     # Each hand's own thumb -> index span. Unlike the cross-hand spans this
     # needs only one hand, because both endpoints are on that same hand.
@@ -275,6 +283,7 @@ def draw_face_mask(
     pose: "FacePose | None",
     mask_rgba: np.ndarray,
     *,
+    quad: "np.ndarray | None" = None,
     mirrored: bool = False,
 ) -> np.ndarray:
     """Warp ``mask_rgba`` onto the face described by ``pose``.
@@ -334,10 +343,10 @@ def draw_face_mask(
         _camera_matrix(width, height),
         np.zeros((4, 1), dtype=np.float64),
     )
-    quad = projected.reshape(-1, 2).astype(np.float32)
+    face_quad = projected.reshape(-1, 2).astype(np.float32)
     if mirrored:
-        quad[:, 0] = (width - 1) - quad[:, 0]
-    if not np.isfinite(quad).all():
+        face_quad[:, 0] = (width - 1) - face_quad[:, 0]
+    if not np.isfinite(face_quad).all():
         # A degenerate pose (e.g. behind the camera) projects to inf/nan --
         # draw nothing rather than handing OpenCV garbage coordinates.
         return canvas
@@ -346,11 +355,35 @@ def draw_face_mask(
         [[0, 0], [mask_w - 1, 0], [mask_w - 1, mask_h - 1], [0, mask_h - 1]],
         dtype=np.float32,
     )
-    transform = cv2.getPerspectiveTransform(src, quad)
+    transform = cv2.getPerspectiveTransform(src, face_quad)
+
+    # No window, no augmentation: the mask exists only inside the frame the
+    # hands make. This is the feature, not an optimisation -- though it is
+    # also what keeps the cost down, because everything below works inside
+    # the window's bounding box rather than across the whole frame.
+    if quad is None:
+        return canvas
+    x0 = max(0, int(quad[:, 0].min()))
+    x1 = min(width, int(quad[:, 0].max()) + 1)
+    y0 = max(0, int(quad[:, 1].min()))
+    y1 = min(height, int(quad[:, 1].max()) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return canvas
+
+    roi_w, roi_h = x1 - x0, y1 - y0
+    # Shift the destination into ROI coordinates so warpPerspective renders
+    # only the window, never the whole frame.
+    offset = np.array([[1.0, 0.0, -x0], [0.0, 1.0, -y0], [0.0, 0.0, 1.0]])
     warped = cv2.warpPerspective(
-        mask_rgba, transform, (width, height),
+        mask_rgba, offset @ transform, (roi_w, roi_h),
         flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0),
     )
-    alpha = warped[:, :, 3:4].astype(np.float32) / 255.0
-    canvas[:] = (warped[:, :, :3] * alpha + canvas * (1.0 - alpha)).astype(np.uint8)
+
+    window = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    cv2.fillPoly(window, [quad - np.array([x0, y0], dtype=np.int32)], 255)
+
+    alpha = (warped[:, :, 3].astype(np.float32) / 255.0) * (window > 0)
+    roi = canvas[y0:y1, x0:x1]
+    roi[:] = (warped[:, :, :3] * alpha[:, :, None]
+              + roi * (1.0 - alpha[:, :, None])).astype(np.uint8)
     return canvas

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from zoomblur.hands import Fingertips
-from zoomblur.overlay import TIP_COLORS, draw_fingertips
+from zoomblur.overlay import TIP_COLORS, draw_fingertips, hand_quad
 
 
 def _blank(width: int = 100, height: int = 100) -> np.ndarray:
@@ -116,8 +116,7 @@ def test_two_hands_are_joined_thumb_to_thumb_and_index_to_index() -> None:
     assert canvas[79, 50].any(), "no index-to-index line"
     # They must be two DIFFERENT spans, not one line serving both. Their
     # colours are the discriminator: thumb red and index orange differ only
-    # in green (80 vs 200). (The area between them is the white panel, so
-    # "is the middle blank" no longer distinguishes anything.)
+    # in green (80 vs 200).
     assert int(canvas[20, 50][1]) < int(canvas[79, 50][1]), (
         "the two spans are not distinct thumb/index colours"
     )
@@ -232,11 +231,48 @@ def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# within-hand thumb -> index span
+# --------------------------------------------------------------------------- #
+def test_each_hand_is_joined_thumb_to_index_independently() -> None:
+    """Each hand's own span, so one hand is enough to get one -- unlike the
+    cross-hand spans, both endpoints are on the same hand."""
+    canvas = _blank()
+    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4)
+
+    assert canvas[20, 50].any(), "no thumb-to-index span on a single hand"
+
+
+def test_both_hands_get_their_own_span() -> None:
+    """Two hands must produce two separate spans, not one line between them."""
+    canvas = _blank()
+    hands = (_hand((0.1, 0.1), (0.4, 0.1)), _hand((0.6, 0.9), (0.9, 0.9)))
+    draw_fingertips(canvas, hands, radius=3)
+
+    assert canvas[10, 25].any(), "first hand's span missing"
+    assert canvas[89, 74].any(), "second hand's span missing"
+
+
+def test_the_within_hand_span_fades_from_thumb_colour_to_index_colour() -> None:
+    """The gradient is the whole point: the line should read as belonging to
+    both dots it joins. Thumb red and index orange differ only in green
+    (80 -> 200), so green rising along the span is the signal.
+    """
+    canvas = _blank()
+    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.8, 0.2)),), radius=4, thickness=3)
+
+    near_thumb = int(canvas[20, 28][1])
+    near_index = int(canvas[20, 71][1])
+    assert near_thumb < near_index, (
+        f"span is not fading thumb->index (green {near_thumb} -> {near_index})"
+    )
+    # And it really is spanning the two tip colours, not some third hue.
+    assert TIP_COLORS[0][1] <= near_thumb <= TIP_COLORS[1][1]
+    assert TIP_COLORS[0][1] <= near_index <= TIP_COLORS[1][1]
+
+
+# --------------------------------------------------------------------------- #
 # the framed panel
 # --------------------------------------------------------------------------- #
-WHITE = (255, 255, 255)
-
-
 def _grey(width: int = 100, height: int = 100, value: int = 90) -> np.ndarray:
     """A non-black canvas, so 'left unchanged' is a meaningful assertion."""
     return np.full((height, width, 3), value, dtype=np.uint8)
@@ -245,72 +281,6 @@ def _grey(width: int = 100, height: int = 100, value: int = 90) -> np.ndarray:
 def _square_hands() -> tuple[Fingertips, ...]:
     """Two hands whose four tips bound an axis-aligned square, px (20,20)-(79,79)."""
     return (_hand((0.2, 0.2), (0.2, 0.8)), _hand((0.8, 0.2), (0.8, 0.8)))
-
-
-def test_the_quadrilateral_between_two_hands_is_filled_white() -> None:
-    canvas = _grey()
-    draw_fingertips(canvas, _square_hands(), radius=3)
-
-    assert tuple(int(c) for c in canvas[50, 50]) == WHITE, "panel centre not white"
-
-
-def test_everything_outside_the_panel_is_left_exactly_as_it_was() -> None:
-    """The whole point: inside becomes white, the rest of the image is untouched."""
-    canvas = _grey()
-    before = canvas.copy()
-    draw_fingertips(canvas, _square_hands(), radius=3)
-
-    # Corners well outside the 20..79 square.
-    for y, x in ((5, 5), (5, 94), (94, 5), (94, 94), (50, 5), (5, 50)):
-        assert tuple(canvas[y, x]) == tuple(before[y, x]), f"pixel ({y},{x}) changed"
-
-
-def test_one_hand_paints_no_panel() -> None:
-    """Two points cannot enclose an area."""
-    canvas = _grey()
-    draw_fingertips(canvas, (_hand((0.2, 0.2), (0.2, 0.8)),), radius=3)
-
-    assert tuple(int(c) for c in canvas[50, 50]) != WHITE
-
-
-def test_an_unusable_corner_suppresses_the_panel() -> None:
-    """A quadrilateral needs all four corners; three would fill the wrong shape."""
-    canvas = _grey()
-    hands = (_hand((float("nan"), 0.2), (0.2, 0.8)), _hand((0.8, 0.2), (0.8, 0.8)))
-    draw_fingertips(canvas, hands, radius=3)
-
-    assert tuple(int(c) for c in canvas[50, 50]) != WHITE
-
-
-def test_the_border_spans_stay_visible_on_top_of_the_panel() -> None:
-    """The frame is the point; a fill that swallowed its own border would be
-    indistinguishable from a plain white rectangle."""
-    canvas = _grey()
-    draw_fingertips(canvas, _square_hands(), radius=3, thickness=3)
-
-    left_edge = tuple(int(c) for c in canvas[50, 20])
-    assert left_edge != WHITE, "the left span was painted over by the fill"
-    assert left_edge != (90, 90, 90), "the left span is missing entirely"
-
-
-def test_the_panel_follows_mirroring() -> None:
-    """A mirrored panel drawn on the unmirrored side still looks plausible."""
-    hands = (_hand((0.05, 0.2), (0.05, 0.8)), _hand((0.35, 0.2), (0.35, 0.8)))
-
-    plain = _grey()
-    draw_fingertips(plain, hands, radius=3)
-    mirrored = _grey()
-    draw_fingertips(mirrored, hands, mirrored=True, radius=3)
-
-    # Unmirrored the panel spans x=5..35; mirrored it spans x=64..94.
-    assert tuple(int(c) for c in plain[50, 20]) == WHITE
-    assert tuple(int(c) for c in mirrored[50, 79]) == WHITE
-    assert tuple(int(c) for c in mirrored[50, 20]) != WHITE
-
-
-# ---------------------------------------------------------------------------
-# mask asset loading
-# ---------------------------------------------------------------------------
 
 
 def test_placeholder_mask_is_bgra_with_transparent_and_opaque_regions() -> None:
@@ -368,6 +338,20 @@ def test_loading_is_cached_by_path(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _full_window(width: int = 640, height: int = 480) -> np.ndarray:
+    """A window covering the whole frame.
+
+    The mask is only ever drawn inside a hand-framed window, so tests about
+    the mask itself (rotation, alpha, mirroring, degenerate poses) need one --
+    otherwise they would pass for the wrong reason: nothing drawn because
+    there is no window, rather than nothing drawn because the guard worked.
+    """
+    return np.array(
+        [[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
+        dtype=np.int32,
+    )
+
+
 def _front_pose():
     from zoomblur.faces import FacePose
 
@@ -386,7 +370,7 @@ def test_the_mask_is_drawn_onto_the_canvas() -> None:
     from zoomblur.overlay import draw_face_mask, load_mask_rgba
 
     canvas = _grey(640, 480)
-    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None))
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None), quad=_full_window())
     assert (canvas != 90).any(), "nothing was drawn"
 
 
@@ -398,9 +382,9 @@ def test_the_mask_follows_head_rotation() -> None:
 
     mask = load_mask_rgba(None)
     front = _grey(640, 480)
-    draw_face_mask(front, _front_pose(), mask)
+    draw_face_mask(front, _front_pose(), mask, quad=_full_window())
     yawed = _grey(640, 480)
-    draw_face_mask(yawed, _yawed_pose(), mask)
+    draw_face_mask(yawed, _yawed_pose(), mask, quad=_full_window())
     assert not np.array_equal(front, yawed), "the mask ignored head rotation"
 
 
@@ -409,7 +393,7 @@ def test_a_none_pose_draws_nothing() -> None:
 
     canvas = _grey(640, 480)
     before = canvas.copy()
-    draw_face_mask(canvas, None, load_mask_rgba(None))
+    draw_face_mask(canvas, None, load_mask_rgba(None), quad=_full_window())
     assert np.array_equal(canvas, before)
 
 
@@ -426,7 +410,7 @@ def test_transparent_regions_leave_the_canvas_alone() -> None:
 
     canvas = _grey(640, 480)
     before = canvas.copy()
-    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None))
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None), quad=_full_window())
 
     changed = np.argwhere(np.any(canvas != before, axis=2))
     assert changed.size, "nothing was drawn"
@@ -452,7 +436,7 @@ def test_a_degenerate_pose_draws_nothing() -> None:
                                 anchors=((0.0, 0.0),) * 6, score=1.0)
     canvas = _grey(640, 480)
     before = canvas.copy()
-    draw_face_mask(canvas, degenerate_pose, load_mask_rgba(None))
+    draw_face_mask(canvas, degenerate_pose, load_mask_rgba(None), quad=_full_window())
     assert np.array_equal(canvas, before)
 
 
@@ -461,9 +445,9 @@ def test_the_mask_respects_mirroring() -> None:
 
     mask = load_mask_rgba(None)
     plain = _grey(640, 480)
-    draw_face_mask(plain, _yawed_pose(), mask)
+    draw_face_mask(plain, _yawed_pose(), mask, quad=_full_window())
     mirrored = _grey(640, 480)
-    draw_face_mask(mirrored, _yawed_pose(), mask, mirrored=True)
+    draw_face_mask(mirrored, _yawed_pose(), mask, mirrored=True, quad=_full_window())
     assert not np.array_equal(plain, mirrored), "the mirrored flag was ignored"
 
 
@@ -487,7 +471,7 @@ def test_the_mirrored_mask_lands_on_the_opposite_side_of_the_midline() -> None:
     def _centroid_x(mirrored: bool) -> float:
         canvas = _grey(width, height)
         before = canvas.copy()
-        draw_face_mask(canvas, offset_pose, mask, mirrored=mirrored)
+        draw_face_mask(canvas, offset_pose, mask, mirrored=mirrored, quad=_full_window())
         changed_columns = np.argwhere(np.any(canvas != before, axis=2))[:, 1]
         assert changed_columns.size, "nothing was drawn"
         return float(changed_columns.mean())
@@ -499,3 +483,109 @@ def test_the_mirrored_mask_lands_on_the_opposite_side_of_the_midline() -> None:
         f"mirroring did not move the mask across the midline "
         f"(plain centroid {plain_x}, mirrored centroid {mirrored_x}, midline {midline})"
     )
+
+
+# --------------------------------------------------------------------------- #
+# the mask is clipped to the hand-framed window
+# --------------------------------------------------------------------------- #
+def _square_hands() -> tuple[Fingertips, ...]:
+    """Two hands framing the left half of a 640x480 canvas."""
+    return (_hand((0.05, 0.15), (0.05, 0.85)), _hand((0.45, 0.15), (0.45, 0.85)))
+
+
+def test_no_window_means_no_mask() -> None:
+    """The rule: no magic window, no augmentation. One hand cannot frame one."""
+    from zoomblur.overlay import draw_face_mask, hand_quad, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    before = canvas.copy()
+    one = (_hand((0.05, 0.15), (0.05, 0.85)),)
+    quad = hand_quad(one, 640, 480)
+    assert quad is None, "one hand must not produce a window"
+
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None), quad=quad)
+    assert np.array_equal(canvas, before), "a mask was drawn with no window"
+
+
+def test_the_mask_is_drawn_inside_the_window() -> None:
+    from zoomblur.overlay import draw_face_mask, hand_quad, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    quad = hand_quad(_square_hands(), 640, 480)
+    assert quad is not None
+    draw_face_mask(canvas, _front_pose(), load_mask_rgba(None), quad=quad)
+    assert (canvas != 90).any(), "nothing was drawn inside the window"
+
+
+def test_nothing_is_drawn_outside_the_window() -> None:
+    """The clip is the feature: the mask must not spill past the fingers.
+
+    The window here is deliberately SLANTED, so its bounding box is strictly
+    larger than the polygon. An axis-aligned window would make this test
+    vacuous -- the ROI crop alone would satisfy it, and removing the polygon
+    mask entirely would still pass. The corners of the bbox that fall outside
+    the slanted quad are the only place the polygon clip can be observed.
+    """
+    from zoomblur.overlay import draw_face_mask, hand_quad, load_mask_rgba
+
+    canvas = _grey(640, 480)
+    # A trapezoid: the left edge spans most of the height, the right edge is
+    # short and low, so the bbox's top-right corner lies well outside it.
+    # The excluded wedge must lie where the mask actually lands (lower half),
+    # or the polygon clip is unobservable and this test proves nothing. The
+    # right hand's span stops high, so the bottom-right of the bounding box
+    # falls outside the quad.
+    slanted = (
+        _hand((0.10, 0.05), (0.10, 0.95)),
+        _hand((0.80, 0.05), (0.80, 0.40)),
+    )
+    quad = hand_quad(slanted, 640, 480)
+    assert quad is not None
+    # A very close pose, so the warped mask is large enough to cover the whole
+    # bounding box. Otherwise the mask never reaches the bbox corners that lie
+    # outside the polygon, and the polygon clip is unobservable.
+    from zoomblur.faces import FacePose
+
+    close = FacePose(rotation=(0.0, 0.0, 0.0), translation=(0.0, 0.0, 120.0),
+                     anchors=((0.0, 0.0),) * 6, score=1.0)
+    draw_face_mask(canvas, close, load_mask_rgba(None), quad=quad)
+
+    changed = np.argwhere((canvas != 90).any(axis=2))
+    assert changed.size, "nothing drawn at all; the test proves nothing"
+
+    # Every changed pixel must lie inside the polygon, not merely inside its
+    # bounding box. cv2.pointPolygonTest is the authority on that.
+    import cv2
+
+    # Measure signed distance, and allow a sub-pixel tolerance: cv2.fillPoly
+    # rasterises a diagonal edge by pixel centres, so a handful of boundary
+    # pixels sit a fraction outside the mathematically exact polygon. Measured
+    # worst case here is -0.43px. A genuine spill (dropping the polygon mask)
+    # puts pixels tens of pixels out, so 1.5px separates the two cleanly
+    # without tolerating a real bug.
+    distances = [
+        cv2.pointPolygonTest(quad, (float(x), float(y)), True) for y, x in changed
+    ]
+    worst = min(distances)
+    assert worst > -1.5, (
+        f"the mask spilled {abs(worst):.1f}px outside the window polygon "
+        f"({sum(1 for d in distances if d < -1.5)} pixels beyond tolerance)"
+    )
+
+
+def test_the_window_follows_mirroring() -> None:
+    from zoomblur.overlay import hand_quad
+
+    plain = hand_quad(_square_hands(), 640, 480)
+    mirrored = hand_quad(_square_hands(), 640, 480, mirrored=True)
+    assert plain is not None and mirrored is not None
+    # Unmirrored the window sits left of centre; mirrored it sits right of it.
+    assert plain[:, 0].mean() < 320 < mirrored[:, 0].mean()
+
+
+def test_an_unusable_fingertip_suppresses_the_window() -> None:
+    """Three corners would clip to a confident triangle over the wrong region."""
+    from zoomblur.overlay import hand_quad
+
+    hands = (_hand((float("nan"), 0.15), (0.05, 0.85)), _hand((0.45, 0.15), (0.45, 0.85)))
+    assert hand_quad(hands, 640, 480) is None

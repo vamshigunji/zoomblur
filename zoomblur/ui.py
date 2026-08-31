@@ -341,10 +341,12 @@ class PreviewWindow:
     def _compose(self, frame_bgr: np.ndarray, timings: "StageTimings | None") -> np.ndarray:
         canvas = self._canvas(frame_bgr)
         settings = self._settings()
-        if settings.hand_tracking:
-            self._draw_fingertips(canvas, settings)
+        # The mask goes down first so the window's border -- the fingertip
+        # dots and the spans between them -- stays crisp on top of it.
         if settings.face_mask:
             self._draw_face_mask(canvas, settings)
+        if settings.hand_tracking:
+            self._draw_fingertips(canvas, settings)
         if self.show_hud:
             self._draw_hud(canvas, timings)
         return canvas
@@ -376,10 +378,21 @@ class PreviewWindow:
         from zoomblur import overlay  # noqa: PLC0415 - keeps ui importable without it
 
         try:
+            height, width = canvas.shape[:2]
+            # The mask lives only inside the window the hands frame. No
+            # window, no augmentation -- hand_quad returns None and
+            # draw_face_mask draws nothing.
+            window = overlay.hand_quad(
+                getattr(self.pipeline, "fingertips", ()),
+                width,
+                height,
+                mirrored=bool(settings.mirror_preview),
+            )
             overlay.draw_face_mask(
                 canvas,
                 getattr(self.pipeline, "face_pose", None),
                 overlay.load_mask_rgba(settings.face_mask_path or None),
+                quad=window,
                 mirrored=bool(settings.mirror_preview),
             )
         except Exception:  # noqa: BLE001 - an overlay bug must not stop the preview

@@ -168,7 +168,7 @@ def test_compose_draws_the_face_mask_with_the_mirror_flag() -> None:
 
     seen: dict = {}
 
-    def _spy(canvas, tracked_pose, mask_rgba, *, mirrored=False):
+    def _spy(canvas, tracked_pose, mask_rgba, *, quad=None, mirrored=False):
         seen["pose"] = tracked_pose
         seen["mirrored"] = mirrored
         return canvas
@@ -204,3 +204,49 @@ def test_the_legend_mentions_the_face_key() -> None:
     from zoomblur.ui import _LEGEND
 
     assert "f" in _LEGEND and "mask" in _LEGEND.lower()
+
+
+def test_compose_passes_the_hand_window_to_the_face_mask() -> None:
+    """No window, no augmentation: the preview must hand draw_face_mask the
+    quadrilateral the fingers frame, and None when there isn't one.
+
+    Without this the mask would render across the whole frame again, which is
+    precisely the behaviour the window replaced.
+    """
+    import numpy as np
+
+    import zoomblur.overlay as overlay_module
+    from zoomblur.config import Settings
+    from zoomblur.hands import Fingertips
+    from zoomblur.ui import PreviewWindow
+
+    two = (
+        Fingertips(tips=((0.2, 0.2), (0.2, 0.8))),
+        Fingertips(tips=((0.8, 0.2), (0.8, 0.8))),
+    )
+    seen: dict = {}
+
+    def _spy(canvas, pose, mask_rgba, *, quad=None, mirrored=False):
+        seen["quad"] = quad
+        return canvas
+
+    original = overlay_module.draw_face_mask
+    overlay_module.draw_face_mask = _spy
+    try:
+        for label, tips, expect_window in (("two hands", two, True), ("one hand", two[:1], False)):
+            pipeline = _StubPipeline(
+                Settings(face_mask=True, hand_tracking=False, mirror_preview=False).clamped(),
+                fingertips=tips,
+                face_pose=object(),
+            )
+            window = PreviewWindow(pipeline)
+            window.show_hud = False
+            seen.clear()
+            window._compose(np.zeros((64, 96, 3), dtype=np.uint8), None)
+            if expect_window:
+                assert seen["quad"] is not None, f"{label}: no window passed"
+                assert seen["quad"].shape == (4, 2), f"{label}: window is not a quad"
+            else:
+                assert seen["quad"] is None, f"{label}: a window was passed with one hand"
+    finally:
+        overlay_module.draw_face_mask = original
